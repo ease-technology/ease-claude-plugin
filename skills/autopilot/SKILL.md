@@ -1,7 +1,7 @@
 ---
 name: autopilot
-description: Use when Juan hands the session a goal and walks away (for example "take control, don't ask me, use Jev as the second opinion"), or runs /ease:autopilot. The session works in Juan's place through the ease skills, decides every question itself with Jev as a second opinion, logs each decision, and stops only for the actions Juan must approve.
-argument-hint: "<order: the goal, in Juan's words>"
+description: Use when Juan hands the session a goal and walks away (for example "take control, don't ask me, use Jev as the second opinion"), or runs /ease:autopilot. The session works in Juan's place through the ease skills, decides every question itself with Jev as a second opinion, logs each decision, and stops only for the actions Juan must approve. `/ease:autopilot stop` hands the session back to Juan.
+argument-hint: "<order: the goal, in Juan's words> | stop"
 ---
 
 # ease autopilot
@@ -100,6 +100,7 @@ An engine error, an escalated task, a dirty tree or a failed check: fix it yours
 4. **heavy: started <command>.** <What it is: a test suite and its worker count, a container, a dev server or a long build.>
 5. **heavy: stopped <command>.**
 6. **answered: ASK JUAN <n>.** <Juan's answer, in his words>.
+7. **taken over by Juan.** <YYYY-MM-DD HH:MM>.
 ```
 
 A session that continues the file, from Start step 1 or from step 4 when the file exists, adds its own id to the title's list, as `(session <id>, <id>)`. The title is not a numbered entry, so the file stays append-only.
@@ -109,6 +110,22 @@ Each entry gives the decision in bold, why, Jev's picks and confidences with the
 When Juan answers an ASK JUAN entry in this session's own window, append an answered entry that names that entry's number before you act on the answer. It carries no Jev line and no Undo. When Juan says yes to an ASK JUAN entry, in this window or through the pilot, run its `Run:` command exactly as written, alone, as one Bash call: the guard lets that exact text through once.
 
 Each time you start or stop heavy work, meaning a test suite (with its worker count), a container, a dev server or a long build, append a heavy entry that names the command and says started or stopped. A heavy entry is append-only and numbered like every other entry, and it carries no Jev line and no Undo. Autopilot does not clean up or throttle heavy work on its own.
+
+When Juan takes the session over with `/ease:autopilot stop`, append a taken-over entry. Like the heavy and answered entries, it carries no Jev line and no Undo.
+
+## Stop
+
+`/ease:autopilot stop`, typed by Juan in a session running /ease:autopilot (interactive, or a background one he opened with `claude attach <id>`), ends autopilot mode in that session. The session appends a taken-over entry to its decisions file, creating the file with its title when it does not exist yet. It then ends its turn with three lines:
+
+```
+Order: taken over by Juan
+ASK JUAN: <n>
+Decisions: <path>
+```
+
+From then on it works as a normal session: it asks Juan its questions directly in chat, answers a skill's `ask_user` step with his answer and without `--by autopilot`, and no longer decides for him or asks Jev. It does not run `/ease:handoff`.
+
+If this session is not running autopilot, because /ease:autopilot was never started in it or was already stopped, answer in one line, `There is no autopilot to stop.`, and change nothing.
 
 ## Ending
 

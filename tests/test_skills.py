@@ -55,6 +55,12 @@ def test_autopilot_skill_names_its_rules():
         "**answered: ASK JUAN <n>.**",
         "run its `Run:` command exactly as written, alone, as one Bash call",
         "draft it with `/ease:message`",
+        "/ease:autopilot stop",
+        "Order: taken over by Juan",
+        "**taken over by Juan.**",
+        "claude attach <id>",
+        "no longer decides for him or asks Jev",
+        "answer in one line, `There is no autopilot to stop.`, and change nothing",
     ):
         assert term in text, term
     decisions = text.split("## The decisions file")[1].split("\n## ")[0]
@@ -62,6 +68,7 @@ def test_autopilot_skill_names_its_rules():
         "# Autopilot: <the order> (session <id>)",
         "$CLAUDE_CODE_SESSION_ID",
         "(session <id>, <id>)",
+        "**taken over by Juan.**",
     ):
         assert term in decisions, term
 
