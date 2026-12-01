@@ -14,6 +14,8 @@ The engine command is `python3 "<skill base dir>/../../bin/ease-engine"`, run fr
 
 ## Start
 
+When the argument is `stop`, skip Start and follow [Stop](#stop).
+
 1. When the prompt has a `Continue from <path>` line, an earlier autopilot session handed off. Read that file in full, past any tool's default length limit, and every path under its Documents. The order is the prompt without that line. Take `<slug>` from the decisions file the handoff lists, so the decisions file stays the same. Then go on to the open runs below without waiting for Juan.
 2. Find the workspace: the nearest folder, from the current one upward, that contains `.ease-context/`. Never read `.ease-context/config.json`.
 3. `<slug>` is a short slug of the order, like `add-login-page`.

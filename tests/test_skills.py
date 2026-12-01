@@ -60,6 +60,7 @@ def test_autopilot_skill_names_its_rules():
         "**taken over by Juan.**",
         "claude attach <id>",
         "no longer decides for him or asks Jev",
+        "When the argument is `stop`, skip Start and follow [Stop](#stop).",
         "answer in one line, `There is no autopilot to stop.`, and change nothing",
     ):
         assert term in text, term
