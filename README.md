@@ -109,11 +109,13 @@ Whenever autopilot starts or stops a test suite, a container, a dev server or a 
 
 Jev never decides, and autopilot leaves `jev_mode` as it is.
 
+To take a session back, type `/ease:autopilot stop` in it, or in a background session after `claude attach <id>`. The session logs a taken-over entry in its decisions file, ends with `Order: taken over by Juan`, and from then on asks you its questions directly. In a session that is not running autopilot, it answers in one line and changes nothing.
+
 ## Pilot
 
 The pilot is one session that runs your orders across the ease, Souk and Proper workspaces while you are away. It starts a `/ease:autopilot <goal>` worker session for each order, watches the workers, restarts them when they stop, and brings you only the ASK JUAN actions. You talk to it in its window, or from the Claude iPhone app after you type `/rc` there: give it a goal, ask "how's it going?", answer an ASK JUAN entry with yes or no, say "show sessions" to get one read-only line per session in each workspace, with its context size in K tokens, say "take over <session>, <goal>" to hand it a session, "tell <session> <message>" to send a handed-over session a message, or "give back <session>" to take it back. A handed-over session stays the same session under its own name, so you can still `claude attach` it; it keeps its own settings, so the guard does not bind it. For an interactive one, the pilot asks you to press ← or `/bg` first and never stops it.
 
-The pilot acts only on its own `pilot-*` sessions and the ones you handed over, and only reads the rest.
+The pilot acts only on its own `pilot-*` sessions and the ones you handed over, and only reads the rest. It treats a session that ends with `Order: taken over by Juan` like give back.
 
 When a worker or a handed-over session ends with `Order: handed off`, the pilot continues it in a fresh session during the same wake, with the same order and a `Continue from <path>` line naming its handoff. A worker's successor is `pilot-<slug>-<n>`, with the guard. A handed-over session's successor is `<original name>-<n>`, or `<slug>-<n>` when it had no name, and runs without the guard like the session it replaces. It takes that session's place in `orders.md`, so the pilot watches it from then on and never messages the old one again. A handoff is not a restart and does not count toward the 3-restart limit. The pilot logs the old session, the new one and the old one's token count in `decisions.md`. When a fresh session does not appear in `claude agents --json` within 60 seconds of its start, the pilot changes nothing in `orders.md`, logs the failure and adds it to the outbox as a question for you.
 
