@@ -218,6 +218,22 @@ def test_commented_order_session_is_ignored(setup):
     assert finish(watcher) == f"session Live ({HANDED}) is waiting\n"
 
 
+def test_session_taken_over_by_juan_is_ignored(setup):
+    setup.orders(
+        "# Orders\n"
+        f"- [live] ws: goal (session {HANDED})\n"
+        f"# taken over by Juan 2026-12-02 10:00: - [x] ws: goal (session {WORKER})\n"
+    )
+    setup.agents((HANDED, "Live", "busy"), (WORKER, "pilot-x", "busy"))
+    path = setup.decisions("x", WORKER)
+    watcher = setup.baseline()
+    setup.agents((HANDED, "Live", "busy"), (WORKER, "pilot-x", "waiting"))
+    append(path, "1. **ASK JUAN: merge it?** Run: gh pr merge 1")
+    assert still_running(watcher)
+    setup.agents((HANDED, "Live", "waiting"), (WORKER, "pilot-x", "waiting"))
+    assert finish(watcher) == f"session Live ({HANDED}) is waiting\n"
+
+
 FIRED = r"timer \[standup\] fired at \d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
 
