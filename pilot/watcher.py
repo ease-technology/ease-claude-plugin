@@ -7,8 +7,10 @@ longer holds $CLAUDE_CODE_SESSION_ID. Standard library only.
 
 Managed sessions are the `pilot-*` sessions and the sessions that uncommented `- ... (session <id>)`
 lines in <dir>/orders.md name, read with `claude agents --json --all` for each config_dir in
-<dir>/workspaces.json. A decisions file (<workspace>/.ease-context/handoffs/*-decisions.md) is driven
-when its first line holds the id of a managed session. News is:
+<dir>/workspaces.json. A session whose orders.md line starts with `# taken over by Juan` is never managed,
+whatever its name; other commented lines only stop naming their session. A decisions file
+(<workspace>/.ease-context/handoffs/*-decisions.md) is driven when its first line holds the id of a
+managed session. News is:
   - a managed session whose state moves into done, stopped, blocked, failed or waiting from none of
     those, including a session not seen before;
   - a new ASK JUAN, `heavy: started` or `answered: ASK JUAN` line in a driven decisions file.
@@ -58,6 +60,7 @@ from datetime import datetime, timedelta
 PAUSE_LIMIT = 300
 ENDED = {"done", "stopped", "blocked", "failed", "waiting"}
 ORDER = re.compile(r"^- .*\(session ([0-9a-f-]{36})\)", re.M)
+TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ENTRY = re.compile(r"^\d+\. \*\*(ASK JUAN|heavy: started|answered: ASK JUAN)")
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -111,10 +114,12 @@ def entries(workspaces, managed):
 def poll(folder, saved, accept):
     """The news since `saved`, and the new snapshot. `saved` is None when there is no baseline."""
     workspaces = json.loads(read(os.path.join(folder, "workspaces.json")))["workspaces"]
-    orders = set(ORDER.findall(read(os.path.join(folder, "orders.md"))))
+    text = read(os.path.join(folder, "orders.md"))
+    orders = set(ORDER.findall(text))
+    taken = set(TAKEN.findall(text))
 
     def is_managed(session_id, name):
-        return (name or "").startswith("pilot-") or session_id in orders
+        return session_id not in taken and ((name or "").startswith("pilot-") or session_id in orders)
 
     known = (saved or {}).get("sessions", {})
     now = {}
