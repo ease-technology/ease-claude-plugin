@@ -121,7 +121,13 @@ Only these are news:
 
 `heavy: stopped` is not news, and neither is any line in a file whose title names no driven session. Moves between busy and working are not news, and neither is a move from one ended state to another, such as idle or blocked to stopped after `claude stop`. The pilot's own `pilot/decisions.md` is not watched, because the pilot writes it. A session missing from one poll, because a read failed, keeps its last known state. The watcher saves its last snapshot in `watcher-state.json`, and the news waits in `inbox.txt`, so both survive a watcher restart: a new watcher still finds what happened while none ran, and ends on its first poll while `inbox.txt` has a line.
 
-The backstop is a self-paced `/loop` with no interval, and each next wakeup is set to the 1-hour maximum. It starts the watcher only when none is running, then wakes. Quiet wakes follow [Talking to Juan](#talking-to-juan) unchanged.
+The backstop is a self-paced `/loop` with no interval. While `orders.md` has an uncommented order line, each next wakeup is set to 10 minutes (600 seconds); when it has none, to 1 hour (3600 seconds). The tick still starts the watcher only when none is running, then wakes. Quiet wakes follow [Talking to Juan](#talking-to-juan) unchanged.
+
+Every tick checks every open order's worker by the watcher's rule, even when the inbox is empty. A worker that is idle with nothing pending gets its successor by step 6 or its restart by step 7 of [Each wake](#each-wake) in that tick. A worker that is idle on a pending wait, and whose transcript has had no new line for 15 minutes or more (its file modification time), is stuck: it is stopped with `claude stop` while its id is in the pause file below, so the stop is not news, then restarted by step 7 and logged as stuck in `decisions.md`. A busy worker is never touched and never counts as stuck. The time since the last decisions entry is read but never acted on. This read-only command tells whether a worker has a pending wait, with the watcher's own function:
+
+```bash
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import watcher; print("pending" if watcher.pending(sys.argv[2], sys.argv[3]) else "nothing pending")' "<skill base dir>/../../pilot" <config_dir> <sessionId>
+```
 
 Every wake, whether from a watcher exit, the backstop or Juan's message, goes in this order:
 

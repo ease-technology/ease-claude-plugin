@@ -168,7 +168,15 @@ def test_pilot_skill_names_its_rules():
         "A worker whose last message has no ending ended unfinished, and its restart counts toward the 3-restart limit.",
         "A handoff adds no outbox item and asks Juan nothing.",
         "Any other waiting, blocked or idle worker is stopped first with `claude stop <id>`, before its successor or restart starts",
-        "each next wakeup is set to the 1-hour maximum",
+        "While `orders.md` has an uncommented order line, each next wakeup is set to 10 minutes (600 seconds); when it has none, to 1 hour (3600 seconds).",
+        "The tick still starts the watcher only when none is running, then wakes.",
+        "Every tick checks every open order's worker by the watcher's rule, even when the inbox is empty.",
+        "A worker that is idle with nothing pending gets its successor by step 6 or its restart by step 7",
+        "whose transcript has had no new line for 15 minutes or more (its file modification time), is stuck",
+        "logged as stuck in `decisions.md`",
+        "A busy worker is never touched and never counts as stuck.",
+        "The time since the last decisions entry is read but never acted on.",
+        "import watcher; print(\"pending\" if watcher.pending(sys.argv[2], sys.argv[3]) else \"nothing pending\")' \"<skill base dir>/../../pilot\" <config_dir> <sessionId>",
         ".ease-context/handoffs/*-decisions.md",
         "**Weigh the load.**",
         "run `ps` on its process tree: `ps -A -o pid=,ppid=,rss=,%cpu=,command=`, walked from that pid",
@@ -325,11 +333,10 @@ def test_load_context_skill_names_its_rules():
         assert term in text, term
 
 
-def test_pilot_waking_names_no_monitor_and_no_ten_minutes():
+def test_pilot_waking_names_no_monitor():
     text = (SKILLS / "pilot" / "SKILL.md").read_text()
     waking = text[text.index("## Waking") : text.index("## Each wake")]
-    for term in ("Monitor", "10 minutes"):
-        assert term not in waking, term
+    assert "Monitor" not in waking
 
 
 def test_pilot_skill_runs_in_the_foreground_without_remote_control():
