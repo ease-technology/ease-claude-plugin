@@ -246,6 +246,31 @@ def test_session_taken_over_by_juan_is_ignored(setup):
     assert finish(watcher) == f"session Live ({HANDED}) is waiting\n"
 
 
+def test_indented_session_id_counts_for_its_order(setup):
+    setup.orders(f"- [v5-qa] ws: QA walk\n  - [ ] (session {HANDED})\n")
+    setup.agents((HANDED, "QA walk", "busy"))
+    path = setup.decisions("qa", HANDED)
+    watcher = setup.baseline()
+    append(path, "1. **ASK JUAN: merge it?** Run: gh pr merge 1")
+    assert finish(watcher) == f"new entry {path}:1. **ASK JUAN: merge it?** Run: gh pr merge 1\n"
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.baseline()
+    setup.agents((HANDED, "QA walk", "waiting"))
+    assert finish(watcher) == f"session QA walk ({HANDED}) is waiting\n"
+
+
+def test_indented_session_id_under_a_comment_is_ignored(setup):
+    setup.orders(f"# done 2026-12-02: - [v5-qa] ws: QA walk\n  - [ ] (session {HANDED})\n")
+    setup.agents((HANDED, "QA walk", "busy"))
+    path = setup.decisions("qa", HANDED)
+    watcher = setup.baseline()
+    setup.agents((HANDED, "QA walk", "waiting"))
+    append(path, "1. **ASK JUAN: merge it?** Run: gh pr merge 1")
+    assert still_running(watcher)
+    stop(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+
+
 IDLE = f"session pilot-login ({WORKER}) is idle\n"
 
 
