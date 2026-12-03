@@ -424,6 +424,14 @@ def load_watcher():
     return module
 
 
+def test_pending_expands_a_tilde_config_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".claude-souk" / "projects" / "x"
+    folder.mkdir(parents=True)
+    (folder / f"{WORKER}.jsonl").write_text('{"content": "Command running in background with ID: b1"}\n')
+    assert load_watcher().pending("~/.claude-souk", WORKER)
+
+
 def test_slot_walks_back_to_the_latest_scheduled_time():
     slot = load_watcher().slot
     saturday, wednesday = datetime(2026, 11, 28, 12, 0), datetime(2026, 11, 25, 12, 0)

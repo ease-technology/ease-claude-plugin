@@ -122,7 +122,7 @@ def pending(config_dir, session_id):
     """True when the session's transcript has a background task it started and no task-notification ended."""
     started, ended = set(), set()
     try:
-        for path in glob.glob(os.path.join(config_dir, "projects", "*", session_id + ".jsonl")):
+        for path in glob.glob(os.path.join(os.path.expanduser(config_dir), "projects", "*", session_id + ".jsonl")):
             with open(path) as file:
                 text = file.read()
             for pattern in STARTS:
