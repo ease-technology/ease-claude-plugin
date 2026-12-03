@@ -11,10 +11,19 @@ lines in <dir>/orders.md name, read with `claude agents --json --all` for each c
 whatever its name; other commented lines only stop naming their session. A decisions file
 (<workspace>/.ease-context/handoffs/*-decisions.md) is driven when its first line holds the id of a
 managed session. News is:
-  - a managed session whose state moves into done, stopped, blocked, failed or waiting from none of
-    those, including a session not seen before;
+  - a managed session whose state moves into done, stopped, blocked, failed, waiting or idle from none
+    of those, including a session not seen before;
   - a new ASK JUAN, `heavy: started` or `answered: ASK JUAN` line in a driven decisions file.
 A session missing from a poll keeps its last known state. `heavy: stopped` lines are never news.
+
+A session is idle when `claude agents` lists its status as idle and its state is not one of the ended
+states above. It counts as working instead while its transcript (<config_dir>/projects/*/<sessionId>.jsonl)
+has a background task it started with no later <task-notification> naming that <task-id>. The start texts
+are a background shell command (`Command running in background with ID: <id>`), a shell command moved to
+the background after a timeout (`moved to the background (ID: <id>)`) or as a task (`moved to the
+background as task <id>`), a background subagent (`Async agent launched successfully` with its
+`agentId: <id>`) and a watch (`Monitor started (task <id>`). A foreground subagent's agentId does not
+count, since it never gets a task-notification. A missing or unreadable transcript means nothing is pending.
 
 The snapshot is saved to <dir>/watcher-state.json after every poll, so a restarted watcher still finds
 what happened while none ran. With no saved snapshot, or an unreadable one, the first poll only takes a
@@ -58,7 +67,7 @@ import time
 from datetime import datetime, timedelta
 
 PAUSE_LIMIT = 300
-ENDED = {"done", "stopped", "blocked", "failed", "waiting"}
+ENDED = {"done", "stopped", "blocked", "failed", "waiting", "idle"}
 ORDER = re.compile(r"^- .*\(session ([0-9a-f-]{36})\)", re.M)
 TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -69,6 +78,14 @@ TIMER = re.compile(
     r" ([^\s:]+): (.+?)(?: \(last (\d{4}-\d{2}-\d{2} \d{1,2}:\d{2})\))?$"
 )
 MINUTE = "%Y-%m-%d %H:%M"
+STARTS = (
+    re.compile(r"Command running in background with ID: (\w+)"),
+    re.compile(r"moved to the background \(ID: (\w+)\)"),
+    re.compile(r"moved to the background as task (\w+)"),
+    re.compile(r"Async agent launched successfully[^\n]*?agentId: (\w+)"),
+    re.compile(r"Monitor started \(task (\w+)"),
+)
+TASK_ID = re.compile(r"<task-id>(\w+)</task-id>")
 
 
 def read(path, default=""):
@@ -99,6 +116,21 @@ def listed_sessions(config_dir):
         return []
 
 
+def pending(config_dir, session_id):
+    """True when the session's transcript has a background task it started and no task-notification ended."""
+    started, ended = set(), set()
+    try:
+        for path in glob.glob(os.path.join(config_dir, "projects", "*", session_id + ".jsonl")):
+            with open(path) as file:
+                text = file.read()
+            for pattern in STARTS:
+                started.update(pattern.findall(text))
+            ended.update(TASK_ID.findall(text))
+    except (OSError, ValueError):
+        return False
+    return bool(started - ended)
+
+
 def entries(workspaces, managed):
     """Every tracked `<file>:<line>` in the decisions files whose first line names a managed session."""
     found = []
@@ -124,9 +156,14 @@ def poll(folder, saved, accept):
     known = (saved or {}).get("sessions", {})
     now = {}
     for workspace in workspaces:
-        for s in listed_sessions(os.path.expanduser(workspace["config_dir"])):
+        config_dir = os.path.expanduser(workspace["config_dir"])
+        for s in listed_sessions(config_dir):
             if is_managed(s["sessionId"], s.get("name")):
-                now[s["sessionId"]] = {"name": s.get("name") or "", "state": s.get("state") or s.get("status")}
+                status = s.get("status")
+                state = s.get("state") or status
+                if status == "idle" and state not in ENDED:
+                    state = "working" if pending(config_dir, s["sessionId"]) else "idle"
+                now[s["sessionId"]] = {"name": s.get("name") or "", "state": state}
     sessions = {i: s for i, s in {**known, **now}.items() if is_managed(i, s["name"])}
     lines = entries(workspaces, set(sessions) | orders)
     snapshot = {"sessions": sessions, "entries": lines}

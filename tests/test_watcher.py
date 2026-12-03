@@ -44,9 +44,21 @@ class Setup:
         (self.dir / "timers.md").write_text(text)
 
     def agents(self, *sessions):
-        """Each session is (sessionId, name, state)."""
-        listed = [{"id": i[:8], "sessionId": i, "name": n, "state": s} for i, n, s in sessions]
+        """Each session is (sessionId, name, state) or (sessionId, name, state, status)."""
+        listed = []
+        for i, n, s, *status in sessions:
+            entry = {"id": i[:8], "sessionId": i, "name": n, "state": s}
+            if status:
+                entry["status"] = status[0]
+            listed.append(entry)
         (self.config / "agents.json").write_text(json.dumps(listed))
+
+    def transcript(self, session_id, *lines):
+        folder = self.config / "projects" / "x"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{session_id}.jsonl"
+        path.write_text("".join(line + "\n" for line in lines))
+        return path
 
     def decisions(self, name, title_id, *lines):
         path = self.ws / ".ease-context" / "handoffs" / f"{name}-decisions.md"
@@ -232,6 +244,77 @@ def test_session_taken_over_by_juan_is_ignored(setup):
     assert still_running(watcher)
     setup.agents((HANDED, "Live", "waiting"), (WORKER, "pilot-x", "waiting"))
     assert finish(watcher) == f"session Live ({HANDED}) is waiting\n"
+
+
+IDLE = f"session pilot-login ({WORKER}) is idle\n"
+
+
+def test_idle_with_nothing_pending_is_news_once(setup):
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+    assert (setup.dir / "inbox.txt").read_text() == IDLE
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_idle_on_a_pending_background_task_is_not_news(setup):
+    path = setup.transcript(WORKER, '{"content": "Command running in background with ID: b1"}')
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert still_running(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    assert still_running(watcher)
+    append(path, '{"content": "<task-notification><task-id>b1</task-id>"}')
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+
+
+def test_idle_on_a_pending_background_subagent_is_not_news(setup):
+    path = setup.transcript(
+        WORKER,
+        '{"content": "Done. agentId: f1 (use SendMessage to continue)"}',
+        '{"content": "Async agent launched successfully. agentId: a1 (internal ID x)"}',
+    )
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert still_running(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    assert still_running(watcher)
+    append(path, '{"content": "<task-notification><task-id>a1</task-id>"}')
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+
+
+def test_idle_then_stopped_or_done_is_not_news(setup):
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    setup.agents((WORKER, "pilot-login", "stopped", "idle"))
+    assert still_running(watcher)
+    setup.agents((WORKER, "pilot-login", "done", "idle"))
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_unreadable_transcript_counts_as_idle(setup):
+    (setup.config / "projects" / "x" / f"{WORKER}.jsonl").mkdir(parents=True)
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
 
 
 FIRED = r"timer \[standup\] fired at \d{4}-\d{2}-\d{2} \d{2}:\d{2}"
