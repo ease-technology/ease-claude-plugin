@@ -161,9 +161,22 @@ def test_pilot_skill_names_its_rules():
         "run_in_background",
         "watcher.pid",
         "kill -0",
-        "done, stopped, blocked, failed or waiting",
-        "Moves among busy, working and idle are not news, and neither is a move from one ended state to another, such as blocked to stopped after `claude stop`.",
-        "each next wakeup is set to the 1-hour maximum",
+        "done, stopped, blocked, failed, waiting or idle",
+        "Moves between busy and working are not news, and neither is a move from one ended state to another, such as idle or blocked to stopped after `claude stop`.",
+        "A last message's ending is its last line that starts with `Order: `, wherever that line stands in the message; a message with no such line has no ending.",
+        "(a background shell command, a background subagent or a watch) with no later <task-notification> naming its task id",
+        "A worker whose last message has no ending ended unfinished, and its restart counts toward the 3-restart limit.",
+        "A handoff adds no outbox item and asks Juan nothing.",
+        "Any other waiting, blocked or idle worker is stopped first with `claude stop <id>`, before its successor or restart starts",
+        "While `orders.md` has an uncommented order line, each next wakeup is set to 10 minutes (600 seconds); when it has none, to 1 hour (3600 seconds).",
+        "The tick still starts the watcher only when none is running, then wakes.",
+        "Every tick checks every open order's worker by the watcher's rule, even when the inbox is empty.",
+        "A worker that is idle with nothing pending gets its successor by step 6 or its restart by step 7",
+        "whose transcript has had no new line for 15 minutes or more (its file modification time), is stuck",
+        "logged as stuck in `decisions.md`",
+        "A busy worker is never touched and never counts as stuck.",
+        "The time since the last decisions entry is read but never acted on.",
+        "import watcher; print(\"pending\" if watcher.pending(sys.argv[2], sys.argv[3]) else \"nothing pending\")' \"<skill base dir>/../../pilot\" <config_dir> <sessionId>",
         ".ease-context/handoffs/*-decisions.md",
         "**Weigh the load.**",
         "run `ps` on its process tree: `ps -A -o pid=,ppid=,rss=,%cpu=,command=`, walked from that pid",
@@ -258,7 +271,7 @@ def test_pilot_skill_keeps_timers():
         "is logged in `decisions.md` and changes nothing: no order or worker starts, and the line's `last` stays",
         "is logged in `decisions.md`, and Juan is told in one chat line.",
         "A timer order is the `orders.md` line whose slug matches a `timers.md` line.",
-        "When its worker's last message starts `Order: done` or `Order: waiting on Juan`, the order is closed",
+        "When its worker's ending is `Order: done` or `Order: waiting on Juan`, the order is closed",
         "log in `decisions.md` that the run ended and how many ASK JUAN entries it wrote",
         "A run with no entries adds no outbox item and sends no push.",
         "Once added, they stay open in every composed push until answered.",
@@ -320,11 +333,10 @@ def test_load_context_skill_names_its_rules():
         assert term in text, term
 
 
-def test_pilot_waking_names_no_monitor_and_no_ten_minutes():
+def test_pilot_waking_names_no_monitor():
     text = (SKILLS / "pilot" / "SKILL.md").read_text()
     waking = text[text.index("## Waking") : text.index("## Each wake")]
-    for term in ("Monitor", "10 minutes"):
-        assert term not in waking, term
+    assert "Monitor" not in waking
 
 
 def test_pilot_skill_runs_in_the_foreground_without_remote_control():

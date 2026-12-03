@@ -44,9 +44,21 @@ class Setup:
         (self.dir / "timers.md").write_text(text)
 
     def agents(self, *sessions):
-        """Each session is (sessionId, name, state)."""
-        listed = [{"id": i[:8], "sessionId": i, "name": n, "state": s} for i, n, s in sessions]
+        """Each session is (sessionId, name, state) or (sessionId, name, state, status)."""
+        listed = []
+        for i, n, s, *status in sessions:
+            entry = {"id": i[:8], "sessionId": i, "name": n, "state": s}
+            if status:
+                entry["status"] = status[0]
+            listed.append(entry)
         (self.config / "agents.json").write_text(json.dumps(listed))
+
+    def transcript(self, session_id, *lines):
+        folder = self.config / "projects" / "x"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{session_id}.jsonl"
+        path.write_text("".join(line + "\n" for line in lines))
+        return path
 
     def decisions(self, name, title_id, *lines):
         path = self.ws / ".ease-context" / "handoffs" / f"{name}-decisions.md"
@@ -234,6 +246,102 @@ def test_session_taken_over_by_juan_is_ignored(setup):
     assert finish(watcher) == f"session Live ({HANDED}) is waiting\n"
 
 
+def test_indented_session_id_counts_for_its_order(setup):
+    setup.orders(f"- [v5-qa] ws: QA walk\n  - [ ] (session {HANDED})\n")
+    setup.agents((HANDED, "QA walk", "busy"))
+    path = setup.decisions("qa", HANDED)
+    watcher = setup.baseline()
+    append(path, "1. **ASK JUAN: merge it?** Run: gh pr merge 1")
+    assert finish(watcher) == f"new entry {path}:1. **ASK JUAN: merge it?** Run: gh pr merge 1\n"
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.baseline()
+    setup.agents((HANDED, "QA walk", "waiting"))
+    assert finish(watcher) == f"session QA walk ({HANDED}) is waiting\n"
+
+
+def test_indented_session_id_under_a_comment_is_ignored(setup):
+    setup.orders(f"# done 2026-12-02: - [v5-qa] ws: QA walk\n  - [ ] (session {HANDED})\n")
+    setup.agents((HANDED, "QA walk", "busy"))
+    path = setup.decisions("qa", HANDED)
+    watcher = setup.baseline()
+    setup.agents((HANDED, "QA walk", "waiting"))
+    append(path, "1. **ASK JUAN: merge it?** Run: gh pr merge 1")
+    assert still_running(watcher)
+    stop(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+
+
+IDLE = f"session pilot-login ({WORKER}) is idle\n"
+
+
+def test_idle_with_nothing_pending_is_news_once(setup):
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+    assert (setup.dir / "inbox.txt").read_text() == IDLE
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_idle_on_a_pending_background_task_is_not_news(setup):
+    path = setup.transcript(WORKER, '{"content": "Command running in background with ID: b1"}')
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert still_running(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    assert still_running(watcher)
+    append(path, '{"content": "<task-notification><task-id>b1</task-id>"}')
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+
+
+def test_idle_on_a_pending_background_subagent_is_not_news(setup):
+    path = setup.transcript(
+        WORKER,
+        '{"content": "Done. agentId: f1 (use SendMessage to continue)"}',
+        '{"content": "Async agent launched successfully. agentId: a1 (internal ID x)"}',
+    )
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert still_running(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    assert still_running(watcher)
+    append(path, '{"content": "<task-notification><task-id>a1</task-id>"}')
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+
+
+def test_idle_then_stopped_or_done_is_not_news(setup):
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    setup.agents((WORKER, "pilot-login", "stopped", "idle"))
+    assert still_running(watcher)
+    setup.agents((WORKER, "pilot-login", "done", "idle"))
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_unreadable_transcript_counts_as_idle(setup):
+    (setup.config / "projects" / "x" / f"{WORKER}.jsonl").mkdir(parents=True)
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert finish(watcher) == IDLE
+
+
 FIRED = r"timer \[standup\] fired at \d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
 
@@ -314,6 +422,14 @@ def load_watcher():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_pending_expands_a_tilde_config_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".claude-souk" / "projects" / "x"
+    folder.mkdir(parents=True)
+    (folder / f"{WORKER}.jsonl").write_text('{"content": "Command running in background with ID: b1"}\n')
+    assert load_watcher().pending("~/.claude-souk", WORKER)
 
 
 def test_slot_walks_back_to_the_latest_scheduled_time():
