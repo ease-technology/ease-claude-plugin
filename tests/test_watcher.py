@@ -438,3 +438,106 @@ def test_slot_walks_back_to_the_latest_scheduled_time():
     assert slot("weekdays 08:00", saturday) == datetime(2026, 11, 27, 8, 0)
     assert slot("monday 08:00", wednesday) == datetime(2026, 11, 23, 8, 0)
     assert slot("once 2026-11-29 08:00", saturday) is None
+
+
+def day_folder(tmp_path, orders, questions=()):
+    """A pilot folder with orders.md and an outbox holding (item name, kind, state) entries."""
+    (tmp_path / "orders.md").write_text(orders)
+    items = [{"ref": f"r{i}", "kind": kind, "item": name, "text": "?", "state": state}
+             for i, (name, kind, state) in enumerate(questions)]
+    (tmp_path / "outbox.json").write_text(json.dumps({"items": items}))
+    return tmp_path
+
+
+NOW = datetime(2026, 12, 7, 12, 0)
+DAY = f"""# Day 2026-12-07
+max_workers: 8
+## 1. Login page
+- [login] ws: build the login page
+## 2. QA walk
+- [v5-qa] ws: walk the plays
+  - [ ] (session {HANDED})
+## 3. Deploy
+- [deploy] ws: deploy it
+## 4. Backfill
+# waits until 2026-12-07 19:05: - [backfill] ws: run the backfill
+## 5. Report
+# waits until 2026-12-07 08:00: - [report] ws: write the report
+## 6. Pricing
+- [pricing] ws: fix the prices
+## 7. Old thing (closed)
+# done 2026-12-07 10:00: - [old] ws: old thing
+## 8. Summary
+- [summary] ws: summarize
+"""
+SESSIONS = {
+    WORKER: {"name": "pilot-login-2", "state": "working"},
+    HANDED: {"name": "souk-qa", "state": "busy"},
+    OLD: {"name": "pilot-pricing", "state": "done"},
+    OWN: {"name": "pilot-deploy", "state": "idle"},
+}
+
+
+def test_an_item_in_none_of_the_three_states_is_news_on_the_second_poll_once(tmp_path):
+    items = load_watcher().items
+    folder = day_folder(tmp_path, DAY, [("Deploy", "decision", "later"), ("Summary", "result", "new")])
+    news, state = items(folder, None, SESSIONS, NOW)
+    assert news == []
+    assert state == {"lost": {"Report": 1, "Pricing": 1, "Summary": 1}, "closed_open": []}
+    news, state = items(folder, state, SESSIONS, NOW)
+    assert news == [
+        "item 5. Report is not moving, not waiting on Juan and not waiting on a time",
+        "item 6. Pricing is not moving, not waiting on Juan and not waiting on a time",
+        "item 8. Summary is not moving, not waiting on Juan and not waiting on a time",
+    ]
+    news, state = items(folder, state, SESSIONS, NOW)
+    assert news == []
+    assert state["lost"] == {"Report": 3, "Pricing": 3, "Summary": 3}
+    news, state = items(folder, state, {**SESSIONS, OLD: {"name": "pilot-pricing-3", "state": "busy"}}, NOW)
+    assert state["lost"] == {"Report": 4, "Summary": 4}
+
+
+def test_each_open_question_state_counts_as_waiting_on_juan(tmp_path):
+    items = load_watcher().items
+    orders = "## 1. Login page\n## 2. Deploy\n## 3. Report\n## 4. Summary\n"
+    questions = [("Login page", "decision", "new"), ("Deploy", "decision", "sent"),
+                 ("Report", "decision", "later"), ("Summary", "decision", "closed")]
+    news, state = items(day_folder(tmp_path, orders, questions), None, {}, NOW)
+    assert state["lost"] == {"Summary": 1}
+
+
+def test_an_item_closed_with_its_question_open_is_news_once(tmp_path):
+    items = load_watcher().items
+    folder = day_folder(tmp_path, "## 1. Login page\n## 2. Deploy (closed)\n", [("Login page", "decision", "sent")])
+    news, state = items(folder, {}, {}, NOW)
+    assert news == []
+    (folder / "orders.md").write_text("## 1. Login page (closed)\n## 2. Deploy (closed)\n")
+    news, state = items(folder, state, {}, NOW)
+    assert news == ["item 1. Login page closed with a question still open"]
+    news, state = items(folder, state, {}, NOW)
+    assert news == []
+    assert state == {"lost": {}, "closed_open": ["Login page"]}
+
+
+def test_orders_with_no_items_report_nothing_and_an_unreadable_outbox_has_no_questions(tmp_path):
+    items = load_watcher().items
+    folder = day_folder(tmp_path, "# Orders\n- [login] ws: build it\n")
+    assert items(folder, {}, {}, NOW) == ([], {"lost": {}, "closed_open": []})
+    (folder / "outbox.json").write_text("{not json")
+    (folder / "orders.md").write_text("## 1. Login page\n")
+    news, state = items(folder, {"lost": {"Login page": 1}}, {}, NOW)
+    assert news == ["item 1. Login page is not moving, not waiting on Juan and not waiting on a time"]
+
+
+def test_the_watcher_reports_a_lost_item_within_two_polls_and_once(setup):
+    setup.orders("# Day 2026-12-07\n## 1. Login page\n- [login] ws: build the login page\n")
+    setup.agents((WORKER, "pilot-login", "busy"))
+    watcher = setup.baseline()
+    assert still_running(watcher)
+    setup.orders("# Day 2026-12-07\n## 1. Login page\n- [login-v2] ws: build the login page\n")
+    assert finish(watcher) == "item 1. Login page is not moving, not waiting on Juan and not waiting on a time\n"
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []

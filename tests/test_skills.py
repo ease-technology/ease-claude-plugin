@@ -62,6 +62,9 @@ def test_autopilot_skill_names_its_rules():
         "no longer decides for him or asks Jev",
         "When the argument is `stop`, skip Start and follow [Stop](#stop).",
         "answer in one line, `There is no autopilot to stop.`, and change nothing",
+        "What only Juan can do, such as sending a draft, signing in or creating a key, is an ASK JUAN entry too",
+        "plain words that make sense read on their own, and never ask the same thing twice",
+        "A job you leave running, such as a backfill or a deploy, stays watched",
     ):
         assert term in text, term
     decisions = text.split("## The decisions file")[1].split("\n## ")[0]
@@ -101,17 +104,17 @@ def test_pilot_skill_names_its_rules():
         "2. Re-read `~/ease/.ease-context/pilot/instructions.md` and follow it. Every wake re-reads it",
         "If it exists without `instructions.md`, copy `<skill base dir>/../../pilot/instructions.md` into it.",
         "exactly the output of `outbox.py compose`",
-        "outbox.py add --kind decision --ref <file>#<n>",
+        "outbox.py add --kind decision --item <n> --ref <file>#<n>",
         "run `outbox.py drop <file>#<n>` for each `answered: ASK JUAN <n>` entry",
         "Never add from a file whose title names no driven session.",
         "add each ASK JUAN entry that has no matching `answered: ASK JUAN <n>` entry",
         "`outbox.py drop --file <its decisions file>`",
         "`outbox.py list` maps each number to its item",
-        "`outbox.py close 1 2`, and send no push",
+        "`outbox.py close 1 2`. Questions held behind his message go out by step 12",
         "Tell me when <X> is done",
         "outbox.py add --kind result",
         "Every push is exactly the composed push",
-        "It is sent only when a new item joined the outbox",
+        "It is sent once, at the end of the wake.",
         'run `outbox.py remote-control ~/.claude-ease "$CLAUDE_CODE_SESSION_ID"`',
         "On `off`, send no PushNotification and end your reply with exactly the output of `outbox.py compose`",
         "While Remote Control is off, the push goes in chat instead",
@@ -229,9 +232,49 @@ def test_pilot_skill_manages_by_juans_rules():
         "an estimate it cannot back",
         "An ask reaches Juan only when there is truly no other way.",
         "in that same wake",
-        "closing the day",
     ):
         assert term in rules, term
+
+
+def test_pilot_skill_runs_juans_day():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    day = text[text.index("## The day") : text.index("## Juan's words")]
+    for term in (
+        "`# Day <YYYY-MM-DD>`",
+        "`## <n>. <name>`",
+        "` (closed)`",
+        "`# waits until <YYYY-MM-DD HH:MM>: <line>`",
+    ):
+        assert term in text, term
+    for term in (
+        "**Morning.**",
+        "Without a new list, the carried items are the list.",
+        "Numbers stay the same all day.",
+        "**moving:**",
+        "**waiting on Juan:** it has one open question in the outbox",
+        "**waiting on a time:**",
+        "An item in none of these is lost.",
+        "joins the end of the list as the next number, in Juan's words",
+        "An item closes only when its work is done and Juan owes it nothing",
+        "When he says \"I'll do it\", that is its question",
+        "**End of day.**",
+        "closed, carried to tomorrow, or run tonight",
+        "**carried**, or no answer, carries it",
+        "**run tonight** is his yes for that work",
+        "`# carried: <line>`",
+        "**Overnight** the pilot asks nothing",
+    ):
+        assert term in day, term
+    for term in (
+        "Every line you send him, a question, a result or a status line, is `<n>. <name>: …`",
+        "It never uses a bare letter, a session name or a file name",
+        "One message goes out at a time",
+        "run `outbox.py later`",
+        "one line per item, in his order",
+        "12. When `outbox.py compose` prints a message",
+    ):
+        assert term in text, term
+    assert "Closing the day." not in text
 
 
 
