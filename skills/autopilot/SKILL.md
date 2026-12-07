@@ -85,6 +85,10 @@ Never take these actions alone:
 
 Log the exact action as an ASK JUAN entry and do not take it.
 
+What only Juan can do, such as sending a draft, signing in or creating a key, is an ASK JUAN entry too, with the exact step. Write each ASK JUAN entry in plain words that make sense read on their own, and never ask the same thing twice.
+
+A job you leave running, such as a backfill or a deploy, stays watched: keep a background watch on it until it ends.
+
 ## Small blockers
 
 An engine error, an escalated task, a dirty tree or a failed check: fix it yourself when it is small. Otherwise log it, and move on to other work or end. A question never ends the session: it goes through the question rule.
