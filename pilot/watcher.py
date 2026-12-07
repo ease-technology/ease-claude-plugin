@@ -56,6 +56,20 @@ therefore give one firing. Timer news, with <now> the poll time as YYYY-MM-DD HH
   - `timer line unreadable: <line>` once for each unreadable line.
 The snapshot keeps `timers`, each slug's last fired or skipped slot, and `unreadable`, the lines already
 reported. Timers are checked on every poll, the baseline poll included.
+
+The items of Juan's day are the `## <n>. <name>` headings of orders.md, each holding the lines below it
+up to the next heading. An open item is in one of three states:
+  - moving: an uncommented `- [<slug>] ` order line under it has a managed session that has not ended,
+    named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on that line or the
+    indented lines under it;
+  - waiting on Juan: <dir>/outbox.json has an open question (a decision that is new, sent or later)
+    whose `item` is the item's name;
+  - waiting on a time: a `# waits until <YYYY-MM-DD HH:MM>: ` line under it names a time still to come.
+An item in none of them on two polls in a row is news, once, as `item <n>. <name> is not moving, not
+waiting on Juan and not waiting on a time`. A closed item, whose heading ends with ` (closed)`, that still
+has an open question is news once, as `item <n>. <name> closed with a question still open`. The snapshot
+keeps `lost`, the polls in a row each item has been lost, and `closed_open`, by item name. Items are
+checked on every poll; the baseline poll counts but reports nothing.
 """
 import argparse
 import glob
@@ -88,6 +102,10 @@ STARTS = (
     re.compile(r"Monitor started \(task (\w+)"),
 )
 TASK_ID = re.compile(r"<task-id>(\w+)</task-id>")
+HEADING = re.compile(r"^## (\d+)\. (.+?)( \(closed\))?$")
+ORDER = re.compile(r"^- \[([^\]\s]+)\] ")
+WAITS = re.compile(r"^# waits until (\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}): ")
+QUESTION = ("new", "sent", "later")
 
 
 def read(path, default=""):
@@ -257,6 +275,76 @@ def timers(folder, saved, now):
     return news, {"timers": fired, "unreadable": unreadable}
 
 
+def day(text):
+    """The `## <n>. <name>` items of orders.md as (number, name, closed, lines under the heading)."""
+    found = []
+    for line in text.splitlines():
+        heading = HEADING.match(line)
+        if heading:
+            found.append((int(heading[1]), heading[2], bool(heading[3]), []))
+        elif found:
+            found[-1][3].append(line)
+    return found
+
+
+def moving(lines, sessions):
+    """True when an uncommented order line in `lines` has a managed session that has not ended."""
+    orders, slug = [], None
+    for line in lines:
+        if not line[:1].isspace():
+            order = ORDER.match(line)
+            slug = order[1] if order else None
+            if slug:
+                orders.append((slug, set()))
+        if slug:
+            orders[-1][1].update(SESSION.findall(line))
+    for slug, ids in orders:
+        names = re.compile(rf"pilot-{re.escape(slug)}(-\d+)?")
+        for session_id, s in sessions.items():
+            if (session_id in ids or names.fullmatch(s["name"])) and s["state"] not in ENDED:
+                return True
+    return False
+
+
+def waiting(lines, now):
+    """True when a `# waits until <time>: ` line in `lines` names a time still to come."""
+    for line in lines:
+        match = WAITS.match(line)
+        if match:
+            try:
+                if datetime.strptime(match[1], MINUTE) > now:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def items(folder, saved, sessions, now):
+    """The item news at `now`, and the new `lost` and `closed_open` state. `saved` is None for no baseline."""
+    try:
+        questions = {
+            item.get("item")
+            for item in json.loads(read(os.path.join(folder, "outbox.json"), "{}")).get("items", [])
+            if item.get("kind") == "decision" and item.get("state") in QUESTION
+        }
+    except (ValueError, AttributeError):
+        questions = set()
+    lost_before = (saved or {}).get("lost", {})
+    closed_before = set((saved or {}).get("closed_open", []))
+    lost, closed_open, news = {}, [], []
+    for number, name, closed, lines in day(read(os.path.join(folder, "orders.md"))):
+        if closed:
+            if name in questions:
+                closed_open.append(name)
+                if saved is not None and name not in closed_before:
+                    news.append(f"item {number}. {name} closed with a question still open")
+        elif name not in questions and not waiting(lines, now) and not moving(lines, sessions):
+            lost[name] = lost_before.get(name, 0) + 1
+            if saved is not None and lost[name] == 2:
+                news.append(f"item {number}. {name} is not moving, not waiting on Juan and not waiting on a time")
+    return news, {"lost": lost, "closed_open": closed_open}
+
+
 def load_saved(path):
     """The saved snapshot, or None when it is missing or unreadable."""
     try:
@@ -299,9 +387,12 @@ def main():
             time.sleep(min(options.interval, 1))
             continue
         news, snapshot = poll(folder, saved, accept)
-        timer_news, timer_state = timers(folder, saved, datetime.now())
-        news += timer_news
+        now = datetime.now()
+        timer_news, timer_state = timers(folder, saved, now)
+        item_news, item_state = items(folder, saved, snapshot["sessions"], now)
+        news += timer_news + item_news
         snapshot.update(timer_state)
+        snapshot.update(item_state)
         held = paused(folder)
         if held is not None:
             accept |= held
