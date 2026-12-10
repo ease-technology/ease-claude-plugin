@@ -33,6 +33,14 @@ The ticket can be anything Claude can read: your own words, an issue number, an 
 
 Each session drives its own run by its run id, so several sessions can work at once: tickets and plans side by side, and builds in different repos. A plain `approve` builds in your normal checkout, so approving a plan for a repo that another run is building in fails with "busy with run …", and a repo with local changes fails with the uncommitted-changes error. Answer `approve worktree` instead to build in its own git worktree at `<workspace>/.ease-context/worktrees/<repo>-<run slug>`, branched from the branch your checkout is on, or from that run's base when your checkout is on a run's branch. Its PR goes into that base. A worktree has no dependencies or ignored files such as `.env`, so the worker sets them up there. The worktree is removed when the run is done or cancelled, and the branch is kept. A worktree with uncommitted changes, or one from an escalated run, is kept, and the summary names it.
 
+## Talk
+
+To work out what to build before any ticket exists, run `/ease:talk <a problem, or a list of tasks>` in a workspace that has `.ease-context/`. With a problem, the talk goes through four stages in order, one message and one answer each: the job, the one outcome as a measure, research on real use, and at least three routes. In the research every claim about what people do today names its source and is marked evidence or belief. When you arrive with a list, it sends one message with the job and the outcome, shows no routes, and does the research in the same pass as the code review.
+
+The tasks of the route you pick, or your own list, stay in your count and order. The talk reviews each task against the code and what is live, then drafts one short paragraph per task. You approve the drafts one by one in plain chat, and only when every draft is approved does it print one prompt for a fresh session that writes the tickets.
+
+The talk is kept in `.ease-context/handoffs/<slug>-talk.md`, and `/ease:talk Continue from <absolute path>` goes on with it in a fresh session. The talk reads only through read-only subagents and writes only the talk file. It starts no ticket run or build itself.
+
 ## Tickets
 
 To shape an idea before building it, say so in plain words, for example "I want to improve the component sync in ease studio", or run `/ease:ticket <idea>`. An interviewer agent reads the code, looks up facts and how other products solve the same problem on the web, and asks you only what research can't answer: up to 4 questions at a time, each with a recommended answer, until nothing important is left open (5 rounds at most). Then it writes a one-page ticket to `.ease-context/projects/<name>/tickets/<slug>.md`. The ticket opens with a job story and has numbered acceptance criteria, and you build it with `/ease:build <that path>`.
