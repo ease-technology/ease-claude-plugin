@@ -61,7 +61,7 @@ open
 <the draft paragraph for this task>
 ```
 
-- **The first page** is Job, Outcome with its count, Research claims each with its source and mark, and Routes with the picked one. Each is filled after the answer that closes its stage: Job with the job as he confirmed or corrected it; Outcome with the one measure, what is counted and where the count is read; Research claims with every claim, its source and its mark, the sources named as "not read", and the need he named; Routes with every route shown and the one he picked. A heading that is not answered yet says `open`. When he starts with a list, Routes says his list is the picked route.
+- **The first page** is Job, Outcome with its count, Research claims each with its source and mark, and Routes with the picked one. Each is filled after the answer that closes its stage: Job with the job as he confirmed or corrected it; Outcome with the one measure, what is counted and where the count is read; Research claims with every claim, its source and its mark, the sources named as "not read", and the need he named; Routes with every route shown and the one he picked. A heading that is not answered yet says `open`. When he starts with a list, Routes says his list is the picked route, and Research claims is filled once the review is shown, from the claims of its entries, each with its source and mark, and the sources named as "not read".
 - **Tracker** comes from his words, or from the project's `context.md`, in that order. When neither names one, the line says `not named`.
 - **Findings** has one entry per task of the List, under the same number.
 - **Drafts** has one entry per task of the List, under the same number, each with the status `open` or `approved`.
@@ -149,7 +149,7 @@ It is measured before the first draft, and again before the final prompt. Heavy 
 
 ## Continue
 
-`/ease:talk Continue from <absolute path of a talk file>` goes on with a talk in a fresh session. Read the file in full, past any tool's default length limit. Report which stages are answered and each task's status, both taken from the file. Keep answered stages and approved drafts as they are, and ask nothing again that the file answers. Go on from the first open stage, in the order job, outcome, research, routes, and after the stages from the first open draft.
+`/ease:talk Continue from <absolute path of a talk file>` goes on with a talk in a fresh session. Read the file in full, past any tool's default length limit. Report which stages are answered and each task's status, both taken from the file. Keep answered stages and approved drafts as they are, and ask nothing again that the file answers. Go on from the first open stage, in the order job, outcome, research, routes, then from the first open finding of the review, then from the first open draft. In a talk that started with a list, where Routes says his list is the picked route, show no research or routes stage: go on from the frame message if Job or Outcome is open, then from the first open finding, then from the first open draft.
 
 The continue prompt is one fenced `text` block that holds exactly this command, with the talk file's absolute path and never `~`:
 
@@ -168,7 +168,7 @@ Copy this template word for word and fill in only the path:
 
 Read the talk file in full first. Then, for each draft under Drafts, in his order:
 1. Do one `/ease:ticket` run per draft, with the draft as the idea. The run also reads the job, the outcome and the belief marks from the talk file; the idea of each run stays the draft.
-2. Write the ticket to the tracker the talk file names: edit the existing ticket the draft names, or create a new one when it says "new ticket".
+2. Write the ticket to the tracker the talk file names: edit the existing ticket the draft names, or create a new one when it says "new ticket". When the talk file's Tracker line says "not named", the ticket file is the ticket, and nothing else is written.
 
 Keep his count and order: no split, merge or added ticket. Write tickets only: no build.
 
