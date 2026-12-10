@@ -21,10 +21,10 @@ When his message is `Continue from <absolute path of a talk file>`, follow [Cont
 
 ## Rules
 
-- **Read through subagents only.** The talk reads repo code, the running app and every real source only through read-only subagents, started with the Agent tool. Each one is told to read only, and to return file paths and observed behaviour.
+- **Read through subagents only.** The talk reads repo code, the running app and every real source of the research (the product's data, the tracker, Slack, notes of calls and meetings) only through read-only subagents, started with the Agent tool. Each one is told to read only, and to return file paths, the source of each claim and observed behaviour.
 - **One write.** The talk session itself edits no code, runs no git command that writes, writes to no tracker, sends no message to any person, starts no `/ease:ticket` or `/ease:build`, and writes no memory file. Its only write is the talk file.
 - **His words.** His words go in the talk file as his own sentences, with only dictation noise removed (repeats, fillers, mis-heard words), never a paraphrase. When the talk is unsure what a dictated word was, it asks him about that word before it records the sentence.
-- **Tasks in order, nothing else.** Every stage, plan, review and draft contains no dates, days or schedule, only tasks in order.
+- **Tasks in order, nothing else.** Each of the four stages (job, outcome, research, routes), and every plan, review and draft, contains no dates, days or schedule, only tasks in order.
 
 ## The talk file
 
@@ -61,14 +61,46 @@ open
 <the draft paragraph for this task>
 ```
 
-- **The first page** is Job, Outcome with its count, Research claims each with its source and mark, and Routes with the picked one. A heading that is not answered yet says `open`.
+- **The first page** is Job, Outcome with its count, Research claims each with its source and mark, and Routes with the picked one. Each is filled after the answer that closes its stage: Job with the job as he confirmed or corrected it; Outcome with the one measure, what is counted and where the count is read; Research claims with every claim, its source and its mark, the sources named as "not read", and the need he named; Routes with every route shown and the one he picked. A heading that is not answered yet says `open`. When he starts with a list, Routes says his list is the picked route.
 - **Tracker** comes from his words, or from the project's `context.md`, in that order. When neither names one, the line says `not named`.
 - **Findings** has one entry per task of the List, under the same number.
 - **Drafts** has one entry per task of the List, under the same number, each with the status `open` or `approved`.
 
+## The method
+
+When Juan starts with a problem and no list, the talk runs four stages in this order: job, outcome, research, routes. It offers no pick of a named method. Each stage is one message from the talk and one answer from him. After his one answer the talk moves to the next stage; a correction is recorded and not asked again. The talk writes a first version for him to correct, and never opens with a blank question.
+
+### 1. The job
+
+One message states a named person or kind of user, their situation, and what they are trying to get done. It is written from Juan's words and the record, and it names no feature or solution. His one answer confirms or corrects it, and his correction is recorded by the rule for his words.
+
+### 2. The outcome
+
+One message states exactly one outcome, as a measure that changes and not as a thing shipped. It says what is counted and where the count is read. When no place to read the count exists today, the message says so.
+
+### 3. Research on real use
+
+Read-only subagents read the real sources that the session's tools reach, and those named in the project's `context.md` or in his words: the product's data, the tracker, Slack, notes of calls and meetings, the code. The skill names no fixed list of tools.
+
+- **Source and mark.** Each claim about what the real people do today names its source (a file path, a ticket id, a message with its channel and date, a notes file, a data query) and is marked "evidence" or "belief". A claim with no named source, a prototype or demo, and the talk's own reasoning are marked "belief".
+- **Quotes.** A quote appears only when it is copied word for word from a named source. The talk never invents evidence.
+- **Not read.** A source that cannot be read (no tool, no access, or the read fails) is named as "not read". When no real source exists for a claim, the message says so, and names who to ask and the exact questions to ask.
+- **The need.** With a problem and no list, the message ends with the needs found, each with its marks, and his answer names the one need the routes are for.
+- **The belief it depends on.** When the belief the idea depends on most has no evidence, the message ends with that belief, who to ask and the exact questions, and asks him one thing: go on or pause. On pause, save the talk file and print the continue prompt of [Continue](#continue). On go on, the belief stays marked "belief" in the talk file and in every draft that depends on it.
+
+### 4. Routes
+
+One message gives at least three routes for the one chosen need. Each route has what it costs, what it leaves out, its tasks as a numbered list, and its riskiest assumption. The assumption is written as "We believe that...", named as value, usability, feasibility or viability, and marked evidence or belief.
+
+The talk may say which route it would take and why. It records as picked only the route Juan names. That route's tasks, with any change he makes in the same answer, become the list. After that only his words change the list.
+
+### List first
+
+When Juan starts with a list, the talk sends one message with the job and the outcome, written as in stages 1 and 2, for him to confirm or correct in one answer. It shows no routes, because his list is the picked route, and asks nothing else before the review. It runs the research in the same pass as the code review. Each task's review entry then also carries its claims about real use, each with its source and mark, and the "not read", "who to ask" and "go on or pause" rules apply to the review message.
+
 ## The list
 
-When Juan gives N tasks, the talk file lists exactly N tasks, in his order and numbering. The count and the order stay the same through the review, the drafts and the final prompt, unless his own message adds, removes or reorders a task. The talk never splits, merges, defers or adds a task.
+When Juan gives N tasks, or picks a route with N tasks, the talk file lists exactly N tasks, in his order and numbering. The count and the order stay the same through the review, the drafts and the final prompt, unless his own message adds, removes or reorders a task. The talk never splits, merges, defers or adds a task.
 
 ## Review
 
@@ -88,7 +120,7 @@ A claim that could not be checked is marked "not checked", never stated as fact.
 
 Measure the [context size](#context-size) before the first draft.
 
-Write one paragraph per task, all in one message. Each paragraph says how it works today, what changes, and the existing ticket id it edits or "new ticket".
+Write one paragraph per task, all in one message. Each paragraph says how it works today, what changes, and the existing ticket id it edits or "new ticket". A draft that depends on an unproven belief keeps the mark "belief" on it.
 
 - **Approvals are plain chat.** He approves or sends back a draft in his own words, and no question tool is used.
 - **Sent back.** When he approves some drafts and sends others back, only the ones sent back are rewritten. An approved draft's text in the talk file is never changed afterwards.
@@ -117,7 +149,7 @@ It is measured before the first draft, and again before the final prompt. Heavy 
 
 ## Continue
 
-`/ease:talk Continue from <absolute path of a talk file>` goes on with a talk in a fresh session. Read the file in full, past any tool's default length limit. Report which stages are answered and each task's status, both taken from the file. Keep answered stages and approved drafts as they are, and go on from the first open stage or draft.
+`/ease:talk Continue from <absolute path of a talk file>` goes on with a talk in a fresh session. Read the file in full, past any tool's default length limit. Report which stages are answered and each task's status, both taken from the file. Keep answered stages and approved drafts as they are, and ask nothing again that the file answers. Go on from the first open stage, in the order job, outcome, research, routes, and after the stages from the first open draft.
 
 The continue prompt is one fenced `text` block that holds exactly this command, with the talk file's absolute path and never `~`:
 
@@ -135,7 +167,7 @@ Copy this template word for word and fill in only the path:
 /ease:autopilot Write the tickets of the talk file <absolute path of the talk file>.
 
 Read the talk file in full first. Then, for each draft under Drafts, in his order:
-1. Do one `/ease:ticket` run per draft, with the draft as the idea.
+1. Do one `/ease:ticket` run per draft, with the draft as the idea. The run also reads the job, the outcome and the belief marks from the talk file; the idea of each run stays the draft.
 2. Write the ticket to the tracker the talk file names: edit the existing ticket the draft names, or create a new one when it says "new ticket".
 
 Keep his count and order: no split, merge or added ticket. Write tickets only: no build.

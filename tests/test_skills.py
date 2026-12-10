@@ -393,6 +393,18 @@ def test_talk_skill_names_its_rules():
         "print no prompt",
         "Continue from <absolute path of a talk file>",
         "ASK JUAN",
+        "job, outcome, research, routes",
+        "no pick of a named method",
+        '"evidence" or "belief"',
+        "word for word",
+        "not read",
+        "who to ask",
+        "go on or pause",
+        "at least three routes",
+        "We believe that",
+        "value, usability, feasibility or viability",
+        "shows no routes",
+        "same pass as the code review",
     ):
         assert term in text, term
 
