@@ -101,7 +101,13 @@ An engine error, an escalated task, a dirty tree or a failed check: fix it yours
 # Autopilot: <the order> (session <id>)
 
 1. **<The decision.>** <Why.> Jev: <choice> <confidence>, <choice> <confidence>, <rounds> round(s). Undo: <how>.
-2. **ASK JUAN: <the exact action>.** <Why it waits.> Run: `<the exact command>`, or click <the exact place>.
+2. **ASK JUAN: <the exact action>.**
+   What: <what the thing is, by name>.
+   Found: <what you found>.
+   Yes: <what a yes does>.
+   No: <what a no does>.
+   Run: `<the exact command>`, or click <the exact place>.
+   <The question>?
 3. **contested: <the decision taken>.** Mine: <one line>. Jev: <one line>. Undo: <how>.
 4. **heavy: started <command>.** <What it is: a test suite and its worker count, a container, a dev server or a long build.>
 5. **heavy: stopped <command>.**
@@ -111,7 +117,7 @@ An engine error, an escalated task, a dirty tree or a failed check: fix it yours
 
 A session that continues the file, from Start step 1 or from step 4 when the file exists, adds its own id to the title's list, as `(session <id>, <id>)`. The title is not a numbered entry, so the file stays append-only.
 
-Each entry gives the decision in bold, why, Jev's picks and confidences with the rounds taken (or "Jev: no answer"), and how to undo it. ASK JUAN entries start with **ASK JUAN** and give the exact command or click. Contested entries say **contested**; an important contested one is an ASK JUAN entry with each side in one line.
+Each entry gives the decision in bold, why, Jev's picks and confidences with the rounds taken (or "Jev: no answer"), and how to undo it. An ASK JUAN entry is its `<n>. **ASK JUAN: <the exact action>.**` line, then one line each for `What:` (what the thing is, by name), `Found:` or `Built:` (what you found, or what you built), `Yes:` (what a yes does) and `No:` (what a no does), the `Run:` line with the exact command or click when there is one, and the question last, so the entry can be read and decided on its own. Contested entries say **contested**; an important contested one is an ASK JUAN entry with each side in one line.
 
 When Juan answers an ASK JUAN entry in this session's own window, append an answered entry that names that entry's number before you act on the answer. It carries no Jev line and no Undo. When Juan says yes to an ASK JUAN entry, in this window or through the pilot, run its `Run:` command exactly as written, alone, as one Bash call: the guard lets that exact text through once.
 

@@ -31,6 +31,13 @@ The snapshot is saved to <dir>/watcher-state.json after every poll, so a restart
 what happened while none ran. With no saved snapshot, or an unreadable one, the first poll only takes a
 baseline. The sessions orders.md names count as driven even when `claude agents` cannot list them.
 
+A managed session is stuck when it is idle on a pending wait, as above, and its transcript has not changed
+for 15 minutes or more. That is news once, as `session <name> (<id>) is stuck: idle on a pending wait for
+15 minutes`. The snapshot keeps `stuck`, the ids already reported; an id leaves it when the transcript
+changes or the session is no longer idle on a pending wait, so each such stretch gives one line. A session
+missing from a poll keeps its id there. Stuck sessions are checked on every poll; the baseline poll reports
+nothing.
+
 While <dir>/watcher.pause exists and is under 5 minutes old, the watcher does not poll. Each line of it is a
 session id whose state the next poll takes as known, without news, so the pilot's own `claude stop` and
 wake never wake the pilot. The watcher keeps running through the pause, so no task exit wakes it either.
@@ -58,18 +65,30 @@ The snapshot keeps `timers`, each slug's last fired or skipped slot, and `unread
 reported. Timers are checked on every poll, the baseline poll included.
 
 The items of Juan's day are the `## <n>. <name>` headings of orders.md, each holding the lines below it
-up to the next heading. An open item is in one of three states:
+up to the next heading. An open item is paused when a line under it starts with `# paused ` and it has no
+uncommented `- [<slug>] ` order line; a paused item is never lost. Any other open item is in one of three
+states:
   - moving: an uncommented `- [<slug>] ` order line under it has a managed session that has not ended,
     named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on that line or the
     indented lines under it;
-  - waiting on Juan: <dir>/outbox.json has an open question (a decision that is new, sent or later)
-    whose `item` is the item's name;
+  - waiting on Juan: <dir>/outbox.json has an open question (a decision whose state is open, or one of
+    the old states new, sent and later) whose `item` is the item's name;
   - waiting on a time: a `# waits until <YYYY-MM-DD HH:MM>: ` line under it names a time still to come.
 An item in none of them on two polls in a row is news, once, as `item <n>. <name> is not moving, not
 waiting on Juan and not waiting on a time`. A closed item, whose heading ends with ` (closed)`, that still
-has an open question is news once, as `item <n>. <name> closed with a question still open`. The snapshot
-keeps `lost`, the polls in a row each item has been lost, and `closed_open`, by item name. Items are
-checked on every poll; the baseline poll counts but reports nothing.
+has an open question is news once, as `item <n>. <name> closed with a question still open`. When two
+headings share a name and one of them is open, the open one is the item: the closed one is never reported.
+The snapshot keeps `lost`, the polls in a row each item has been lost, and `closed_open`, by item name.
+Items are checked on every poll; the baseline poll counts but reports nothing.
+
+An unpushed item is an open item of <dir>/outbox.json, a question or a result, whose `pushed` is false.
+While Remote Control is on, an unpushed item whose `at`, or whose last such news, is 10 minutes or more ago
+is news, as `outbox item <ref> is still unpushed after 10 minutes`, so it comes again every 10 minutes. An
+item with no readable `at` counts as that old. Remote Control is read from the pilot's own transcript, the
+id in <dir>/pilot.session under the config_dirs of workspaces.json, by outbox.remote_control_on; with no
+such transcript it is off. With Remote Control off, or nothing unpushed, there is no line. The snapshot
+keeps `unpushed`, the last news time of each ref that is still unpushed. Unpushed items are checked on
+every poll; the baseline poll reports nothing.
 """
 import argparse
 import glob
@@ -80,9 +99,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import outbox  # noqa: E402
+
 
 PAUSE_LIMIT = 300
+STUCK_AFTER = 15 * 60
+UNPUSHED_AFTER = timedelta(minutes=10)
 ENDED = {"done", "stopped", "blocked", "failed", "waiting", "idle"}
 SESSION = re.compile(r"\(session ([0-9a-f-]{36})\)")
 TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
@@ -105,7 +130,7 @@ TASK_ID = re.compile(r"<task-id>(\w+)</task-id>")
 HEADING = re.compile(r"^## (\d+)\. (.+?)( \(closed\))?$")
 ORDER = re.compile(r"^- \[([^\]\s]+)\] ")
 WAITS = re.compile(r"^# waits until (\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}): ")
-QUESTION = ("new", "sent", "later")
+QUESTION = ("open", "new", "sent", "later")
 
 
 def read(path, default=""):
@@ -136,11 +161,24 @@ def listed_sessions(config_dir):
         return []
 
 
+def transcripts(config_dir, session_id):
+    """The paths of the session's transcript under one config folder."""
+    return glob.glob(os.path.join(os.path.expanduser(config_dir), "projects", "*", session_id + ".jsonl"))
+
+
+def unchanged(config_dir, session_id):
+    """The seconds since the session's transcript last changed, or 0 when it cannot be read."""
+    try:
+        return time.time() - max(os.path.getmtime(path) for path in transcripts(config_dir, session_id))
+    except (OSError, ValueError):
+        return 0
+
+
 def pending(config_dir, session_id):
     """True when the session's transcript has a background task it started and no task-notification ended."""
     started, ended = set(), set()
     try:
-        for path in glob.glob(os.path.join(os.path.expanduser(config_dir), "projects", "*", session_id + ".jsonl")):
+        for path in transcripts(config_dir, session_id):
             with open(path) as file:
                 text = file.read()
             for pattern in STARTS:
@@ -185,7 +223,7 @@ def poll(folder, saved, accept):
         return session_id not in taken and ((name or "").startswith("pilot-") or session_id in orders)
 
     known = (saved or {}).get("sessions", {})
-    now = {}
+    now, stuck = {}, set()
     for workspace in workspaces:
         config_dir = os.path.expanduser(workspace["config_dir"])
         for s in listed_sessions(config_dir):
@@ -194,18 +232,26 @@ def poll(folder, saved, accept):
                 state = s.get("state") or status
                 if status == "idle" and state not in ENDED:
                     state = "working" if pending(config_dir, s["sessionId"]) else "idle"
+                    if state == "working" and unchanged(config_dir, s["sessionId"]) >= STUCK_AFTER:
+                        stuck.add(s["sessionId"])
                 now[s["sessionId"]] = {"name": s.get("name") or "", "state": state}
     sessions = {i: s for i, s in {**known, **now}.items() if is_managed(i, s["name"])}
     lines = entries(workspaces, set(sessions) | orders)
-    snapshot = {"sessions": sessions, "entries": lines}
+    snapshot = {"sessions": sessions, "entries": lines, "stuck": []}
     if saved is None:
         return [], snapshot
 
+    reported = set(saved.get("stuck", []))
+    snapshot["stuck"] = sorted(stuck | {i for i in reported if i in sessions and i not in now})
     news = []
     for session_id, s in now.items():
         was = known.get(session_id, {}).get("state")
         if s["state"] in ENDED and was not in ENDED and session_id not in accept:
             news.append(f"session {s['name']} ({session_id}) is {s['state']}")
+    news += [
+        f"session {now[i]['name']} ({i}) is stuck: idle on a pending wait for 15 minutes"
+        for i in sorted(stuck - reported)
+    ]
     seen = set(saved.get("entries", []))
     news += [f"new entry {line}" for line in lines if line not in seen]
     return news, snapshot
@@ -276,7 +322,9 @@ def timers(folder, saved, now):
 
 
 def day(text):
-    """The `## <n>. <name>` items of orders.md as (number, name, closed, lines under the heading)."""
+    """The `## <n>. <name>` items of orders.md as (number, name, closed, lines under the heading, paused).
+
+    An item is paused when it is open, has a `# paused ` line and has no uncommented order line."""
     found = []
     for line in text.splitlines():
         heading = HEADING.match(line)
@@ -284,7 +332,15 @@ def day(text):
             found.append((int(heading[1]), heading[2], bool(heading[3]), []))
         elif found:
             found[-1][3].append(line)
-    return found
+    return [
+        (
+            number, name, closed, lines,
+            not closed
+            and any(line.startswith("# paused ") for line in lines)
+            and not any(ORDER.match(line) for line in lines),
+        )
+        for number, name, closed, lines in found
+    ]
 
 
 def moving(lines, sessions):
@@ -332,17 +388,52 @@ def items(folder, saved, sessions, now):
     lost_before = (saved or {}).get("lost", {})
     closed_before = set((saved or {}).get("closed_open", []))
     lost, closed_open, news = {}, [], []
-    for number, name, closed, lines in day(read(os.path.join(folder, "orders.md"))):
+    found = day(read(os.path.join(folder, "orders.md")))
+    still_open = {name for _, name, closed, _, _ in found if not closed}
+    for number, name, closed, lines, on_hold in found:
         if closed:
-            if name in questions:
+            if name in questions and name not in still_open:
                 closed_open.append(name)
                 if saved is not None and name not in closed_before:
                     news.append(f"item {number}. {name} closed with a question still open")
-        elif name not in questions and not waiting(lines, now) and not moving(lines, sessions):
+        elif not on_hold and name not in questions and not waiting(lines, now) and not moving(lines, sessions):
             lost[name] = lost_before.get(name, 0) + 1
             if saved is not None and lost[name] == 2:
                 news.append(f"item {number}. {name} is not moving, not waiting on Juan and not waiting on a time")
     return news, {"lost": lost, "closed_open": closed_open}
+
+
+def unpushed(folder, saved, now):
+    """The unpushed-item news at `now`, an aware datetime, and the new `unpushed` state.
+
+    `saved` is None for no baseline."""
+    try:
+        waiting_items = [
+            item for item in outbox.load(folder)["items"] if item["state"] == "open" and not item.get("pushed")
+        ]
+        workspaces = json.loads(read(os.path.join(folder, "workspaces.json")))["workspaces"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return [], {"unpushed": {}}
+    before = (saved or {}).get("unpushed", {})
+    told = {item["ref"]: before[item["ref"]] for item in waiting_items if item["ref"] in before}
+    if saved is None or not waiting_items:
+        return [], {"unpushed": told}
+    pilot = read(os.path.join(folder, "pilot.session")).strip()
+    paths = [path for w in workspaces for path in transcripts(w["config_dir"], pilot)] if pilot else []
+    if not outbox.remote_control_on(paths[0] if paths else None):
+        return [], {"unpushed": told}
+    news = []
+    for item in waiting_items:
+        ref = item["ref"]
+        try:
+            since = datetime.fromisoformat(told.get(ref) or item.get("at"))
+            due = now - since >= UNPUSHED_AFTER
+        except (TypeError, ValueError):
+            due = True
+        if due:
+            news.append(f"outbox item {ref} is still unpushed after 10 minutes")
+            told[ref] = now.isoformat(timespec="seconds")
+    return news, {"unpushed": told}
 
 
 def load_saved(path):
@@ -390,9 +481,11 @@ def main():
         now = datetime.now()
         timer_news, timer_state = timers(folder, saved, now)
         item_news, item_state = items(folder, saved, snapshot["sessions"], now)
-        news += timer_news + item_news
+        unpushed_news, unpushed_state = unpushed(folder, saved, datetime.now(timezone.utc))
+        news += timer_news + item_news + unpushed_news
         snapshot.update(timer_state)
         snapshot.update(item_state)
+        snapshot.update(unpushed_state)
         held = paused(folder)
         if held is not None:
             accept |= held
