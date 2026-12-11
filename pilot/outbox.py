@@ -28,8 +28,9 @@ A letter is stored on the item and never changes. A lone question has none.
                                            one of the four lines. A ref that was closed with an answer
                                            is refused with `already answered: <answer>`; any other ref
                                            already in the outbox changes nothing
-  compose                                  the next message, or nothing
-  list                                     the open items, by item number
+  compose                                  the list: every open item, whole, or nothing
+  list                                     the open items, one line each, with kind, ref and state
+  rundown                                  one line per order of the day, with its state
   close <n>|<n>.<letter>... [--answer "<words>"]
                                            closes the open question of each item n and stores the
                                            answer on it. <n> alone is refused, naming the letters,
@@ -39,16 +40,34 @@ A letter is stored on the item and never changes. A lone question has none.
   stop-check                               Stop hook
   remote-control <config_dir> <session_id> prints on or off for that session's transcript
 
-compose prints nothing while no open item is unpushed. Otherwise it prints the line `<N> need you`,
-then one line per open item, `<n>. <name>: <text>`, in item order, an item's questions before its
-results.
+Every item line that code prints starts with the marker of its order: `🔳 <n>` for an open order,
+paused ones included, and `✅ <n>` for one whose heading ends with ` (closed)`, with `.<letter>` after
+the number for a lettered question. When two headings share a name, the open one is the order. A
+paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is not in
+orders.md has the marker `🔳` with no number. No line starts with digits and a dot.
+
+compose prints every open item, the results first and then the questions, each group in Juan's
+order and an order's questions by letter, as blocks with one blank line between them. It prints
+nothing only when no item is open, changes no state, and reads only outbox.json and orders.md.
+  - A result is its short line, `<marker> <name>: <text>`, then its stored entry word for word.
+  - A question is the line `<marker> <name>`, then its What:, Found: or Built:, Yes: and No: lines,
+    its Run: line when it has one, and the question last. A question saved with no stored parts is
+    its short line alone.
+
+The push text is the line `<N> need you`, then the short line of every open item in the same order.
+
+rundown prints one line per `## <n>. <name>` heading of orders.md, in file order, as
+`<marker> <name>: <state>`. The state is the first of these that holds: closed; paused; waiting on
+you, when the order has an open question; waits until <time>; moving; not moving. Paused, waiting
+on a time and moving are read as watcher.py reads them, with the sessions of <dir>/watcher-state.json;
+a missing or unreadable snapshot means no session is moving.
 
 Both hooks read the hook JSON on stdin and allow everything in a session whose id is not the
 content of <dir>/pilot.session. push-check refuses (exit 2) any push that is not exactly the
-composed push, every push while compose prints nothing, and every push while Remote Control is off;
+push text, every push while no open item is unpushed, and every push while Remote Control is off;
 the exact push is recorded as sent: its questions are marked pushed and its results closed.
-stop-check blocks the stop while compose prints a message. While Remote Control is off, stop-check
-instead records a reply that contains the composed push as the push.
+stop-check blocks the stop while an open item is unpushed. While Remote Control is off, stop-check
+instead records a reply that contains the push text as the push.
 Remote Control is off when the transcript's last remote_session_change url is not a claude.ai
 session link, when there is no such line, or when the transcript cannot be read.
 """
@@ -61,11 +80,14 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import watcher  # noqa: E402
+
 MAX_WORDS = 14
 SESSION_LINK = "https://claude.ai/code/session_"
-HEADING = re.compile(r"^## (\d+)\. (.+?)( \(closed\))?$")
 NUMBERED = re.compile(r"\d+\. ")
-LABEL = re.compile(r"(What|Found|Built|Yes|No|Run):\s*(.*)")
+LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
+LABEL = re.compile(rf"({'|'.join(LABELS)}):\s*(.*)")
 TARGET = re.compile(r"(\d+)(?:\.([a-z]))?")
 SLUG = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -136,13 +158,10 @@ def parts(text):
 
 
 def numbers(text):
-    """Each item's number by its name, from the `## <n>. <name>` headings of orders.md."""
-    found = {}
-    for heading in text.splitlines():
-        match = HEADING.match(heading)
-        if match:
-            found[match[2]] = int(match[1])
-    return found
+    """Each order's (number, closed, paused) by its name, from the `## <n>. <name>` headings of
+    orders.md. When two headings share a name, the open one is used."""
+    headings = sorted(watcher.day(text), key=lambda order: not order[2])
+    return {name: (number, closed, paused) for number, name, closed, _, paused in headings}
 
 
 def internal(text, orders_text):
@@ -168,28 +187,86 @@ def internal(text, orders_text):
 
 
 def open_items(state, by_name):
-    """Open items in item order, an item's question before its results; items not in orders.md last."""
+    """Open items: the results, then the questions, each in order of number and then letter; items
+    whose order is not in orders.md come last in their group."""
     items = [item for item in state["items"] if item["state"] == "open"]
-    return sorted(items, key=lambda item: (by_name.get(item.get("item"), float("inf")), item["kind"] != "decision"))
+    return sorted(
+        items,
+        key=lambda item: (
+            item["kind"] == "decision",
+            by_name.get(item.get("item"), (float("inf"),))[0],
+            item.get("letter", ""),
+        ),
+    )
+
+
+def marker(number, closed, letter=None):
+    """`🔳 <n>` for an open order and `✅ <n>` for a closed one, with `.<letter>` for a lettered
+    question, and the sign alone for an order that is not in orders.md."""
+    sign = "✅" if closed else "🔳"
+    if number is None:
+        return sign
+    return f"{sign} {number}.{letter}" if letter else f"{sign} {number}"
+
+
+def head(item, by_name):
+    """The item's marker and the name of its order, with `, paused` for a paused order."""
+    name = item.get("item")
+    number, closed, paused = by_name.get(name, (None, False, False))
+    start = marker(number, closed, item.get("letter"))
+    return f"{start} {name}{', paused' if paused else ''}" if name else start
 
 
 def line(item, by_name):
-    """`<n>. <name>: <text>`, without the number when the item is not in orders.md, and the text alone
-    for an item saved before items had names."""
-    name = item.get("item")
-    number = by_name.get(name)
-    if not name:
-        return item["text"]
-    return f"{number}. {name}: {item['text']}" if number else f"{name}: {item['text']}"
+    """The short line `<marker> <name>: <text>`, or `<marker> <text>` for an item saved before
+    items had names."""
+    return f"{head(item, by_name)}{': ' if item.get('item') else ' '}{item['text']}"
+
+
+def block(item, by_name):
+    """The item whole: a result's short line and stored entry, or a question's marker line, labelled
+    lines and question. A question with no stored parts is its short line."""
+    if item["kind"] != "decision":
+        return "\n".join(filter(None, [line(item, by_name), item.get("entry")]))
+    if "what" not in item:
+        return line(item, by_name)
+    labelled = [f"{label}: {item[label.lower()]}" for label in LABELS if item.get(label.lower())]
+    return "\n".join(filter(None, [head(item, by_name), *labelled, item.get("question")]))
 
 
 def compose(state, orders_text):
-    """The next message, or "" while no open item is unpushed."""
-    if not has_new(state):
-        return ""
+    """The list: every open item whole, or "" when none is open."""
+    by_name = numbers(orders_text)
+    return "\n\n".join(block(item, by_name) for item in open_items(state, by_name))
+
+
+def push_text(state, orders_text):
+    """The push: `<N> need you`, then the short line of every open item."""
     by_name = numbers(orders_text)
     items = open_items(state, by_name)
     return "\n".join([f"{len(items)} need you"] + [line(item, by_name) for item in items])
+
+
+def rundown(folder, state, orders_text):
+    """One line per heading of orders.md, in file order: `<marker> <name>: <state>`."""
+    asked = {item.get("item") for item in state["items"] if item["kind"] == "decision" and item["state"] == "open"}
+    sessions = (watcher.load_saved(os.path.join(folder, "watcher-state.json")) or {}).get("sessions", {})
+    now = datetime.now()
+    found = []
+    for number, name, closed, lines, paused in watcher.day(orders_text):
+        until = next((watcher.WAITS.match(text)[1] for text in lines if watcher.waiting([text], now)), None)
+        if closed:
+            status = "closed"
+        elif paused:
+            status = "paused"
+        elif name in asked:
+            status = "waiting on you"
+        elif until:
+            status = f"waits until {until}"
+        else:
+            status = "moving" if watcher.moving(lines, sessions) else "not moving"
+        found.append(f"{marker(number, closed)} {name}: {status}")
+    return "\n".join(found)
 
 
 def close_refs(state, refs):
@@ -254,8 +331,8 @@ def push_check(folder):
             )
             return 2
         state = load(folder)
-        text = compose(state, orders(folder))
-        if not text:
+        text = push_text(state, orders(folder))
+        if not has_new(state):
             print(
                 "Push refused: nothing to send, because no item is new.",
                 file=sys.stderr,
@@ -278,8 +355,8 @@ def stop_check(folder):
         if not is_pilot(folder, hook):
             return 0
         state = load(folder)
-        text = compose(state, orders(folder))
-        if not text:
+        text = push_text(state, orders(folder))
+        if not has_new(state):
             return 0
         if remote_control_on(hook.get("transcript_path")):
             reason = f"The outbox has an unsent new item. Call PushNotification with exactly this message:\n{text}"
@@ -315,6 +392,7 @@ def main():
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
     commands.add_parser("list")
+    commands.add_parser("rundown")
     close_parser = commands.add_parser("close")
     close_parser.add_argument("targets", nargs="+", type=target)
     close_parser.add_argument("--answer")
@@ -341,7 +419,7 @@ def main():
     state = load(options.dir)
     orders_text = orders(options.dir)
     by_name = numbers(orders_text)
-    names = {number: name for name, number in by_name.items()}
+    names = {number: name for name, (number, _, _) in by_name.items()}
 
     def questions(name):
         """The open questions of the item with this name, in the order added."""
@@ -399,6 +477,11 @@ def main():
         print("added")
     elif options.command == "compose":
         text = compose(state, orders_text)
+        if text:
+            print(text)
+        return 0
+    elif options.command == "rundown":
+        text = rundown(options.dir, state, orders_text)
         if text:
             print(text)
         return 0
