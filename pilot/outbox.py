@@ -1,36 +1,54 @@
 #!/usr/bin/env python3
-"""The pilot's outbox: the open questions and results for Juan, each tied to an item of his day.
+"""The pilot's outbox: the questions and results for Juan, each tied to an item of his day.
 
 Run as `outbox.py --dir <pilot folder> <command>`. The state lives in <dir>/outbox.json as
-{"items": [{ref, kind, item, text, state}], "sent": [{at, text}, ...]}; a missing file counts as
-empty. `item` is the name of the item's `## <n>. <name>` heading in <dir>/orders.md, so its number
-is looked up there and survives a renumbered day. A decision (a question) is new until a push sends
-it, then sent, then closed; `later` turns sent questions into later ones, which stay open. A result
-is closed by the push that sends it. Every write goes to a temp file and then os.replace.
+{"items": [...], "sent": [{at, text}, ...]}; a missing file counts as empty. Every item has ref,
+kind, item, text, state, at (the UTC time it was added), pushed and shown. `item` is the name of the
+item's `## <n>. <name>` heading in <dir>/orders.md, so its number is looked up there and survives a
+renumbered day. `text` is the short line of at most 14 words. `state` is open or closed; the old
+states new, sent and later are read as open. Every write goes to a temp file and then os.replace.
 Standard library only.
 
-  add --kind decision|result --item <n> --ref <ref> <text...>
-                                           refuses an item of 15 or more words, an item number not in
-                                           orders.md, and for a question: a bare letter, an internal
-                                           name, or a second open question for the same item
+A decision (a question) is the ASK JUAN entry at its ref <file>#<n>: the text of <file> from the line
+that starts with `<n>. ` up to the next numbered entry. The entry starts with ASK JUAN, after an
+optional `**`, and holds the lines `What:`, `Found:` or `Built:`, `Yes:`, `No:` and an optional `Run:`,
+then the question, which is the text after the last of those lines. The item stores them whole as
+what, found or built, yes, no, run and question, so the file is not read again. A result stores the
+text at its ref word for word as entry, when the ref can be read.
+
+When an item has several open questions they are lettered in the order added: the second question
+gives the first one `a` and takes `b`, and a later one takes the letter after the highest open one.
+A letter is stored on the item and never changes. A lone question has none.
+
+  add --kind decision|result --item <n> --ref <ref> <short line...>
+                                           refuses a short line of 15 or more words and an item number
+                                           not in orders.md. For a question it also refuses a bare
+                                           letter or an internal name in the short line, and an entry
+                                           that cannot be read, does not start with ASK JUAN, or lacks
+                                           one of the four lines. A ref that was closed with an answer
+                                           is refused with `already answered: <answer>`; any other ref
+                                           already in the outbox changes nothing
   compose                                  the next message, or nothing
   list                                     the open items, by item number
-  close <n>...                             closes the open question of each item n
-  later                                    Juan is done with the current message
+  close <n>|<n>.<letter>... [--answer "<words>"]
+                                           closes the open question of each item n and stores the
+                                           answer on it. <n> alone is refused, naming the letters,
+                                           when the item has several open questions
   drop <ref>... | drop --file <path>       closes refs, or every ref starting with <path>#
   push-check                               PreToolUse hook for PushNotification
   stop-check                               Stop hook
   remote-control <config_dir> <session_id> prints on or off for that session's transcript
 
-One message goes out at a time: compose prints nothing while no item is new or a sent question is
-still open. Otherwise it prints the line `<N> need you`, then one line per open item,
-`<n>. <name>: <text>`, in item order, an item's question before its results.
+compose prints nothing while no open item is unpushed. Otherwise it prints the line `<N> need you`,
+then one line per open item, `<n>. <name>: <text>`, in item order, an item's questions before its
+results.
 
 Both hooks read the hook JSON on stdin and allow everything in a session whose id is not the
 content of <dir>/pilot.session. push-check refuses (exit 2) any push that is not exactly the
 composed push, every push while compose prints nothing, and every push while Remote Control is off;
-the exact push is recorded as sent. stop-check blocks the stop while compose prints a message. While
-Remote Control is off, stop-check instead records a reply that contains the composed push as the push.
+the exact push is recorded as sent: its questions are marked pushed and its results closed.
+stop-check blocks the stop while compose prints a message. While Remote Control is off, stop-check
+instead records a reply that contains the composed push as the push.
 Remote Control is off when the transcript's last remote_session_change url is not a claude.ai
 session link, when there is no such line, or when the transcript cannot be read.
 """
@@ -44,9 +62,11 @@ import tempfile
 from datetime import datetime, timezone
 
 MAX_WORDS = 14
-OPEN = ("new", "sent", "later")
 SESSION_LINK = "https://claude.ai/code/session_"
 HEADING = re.compile(r"^## (\d+)\. (.+?)( \(closed\))?$")
+NUMBERED = re.compile(r"\d+\. ")
+LABEL = re.compile(r"(What|Found|Built|Yes|No|Run):\s*(.*)")
+TARGET = re.compile(r"(\d+)(?:\.([a-z]))?")
 SLUG = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FILE = re.compile(r"\.(md|json|jsonl|py|txt|log|sh|ts|js|vue|go|yml|yaml|toml|csv|html|sql)(#\d+)?$")
@@ -55,9 +75,14 @@ FILE = re.compile(r"\.(md|json|jsonl|py|txt|log|sh|ts|js|vue|go|yml|yaml|toml|cs
 def load(folder):
     try:
         with open(os.path.join(folder, "outbox.json")) as file:
-            return json.load(file)
+            state = json.load(file)
     except FileNotFoundError:
         return {"items": []}
+    for item in state["items"]:
+        if item["state"] in ("new", "sent", "later"):
+            item.setdefault("pushed", item["state"] != "new")
+            item["state"] = "open"
+    return state
 
 
 def save(folder, state):
@@ -73,6 +98,41 @@ def orders(folder):
             return file.read()
     except FileNotFoundError:
         return ""
+
+
+def entry(ref):
+    """The text of the entry at ref <file>#<n>, without its `<n>. `, or None when it cannot be read."""
+    path, _, number = ref.rpartition("#")
+    if not number.isdigit():
+        return None
+    try:
+        with open(path) as file:
+            lines = file.read().splitlines()
+    except (OSError, ValueError):
+        return None
+    start = next((index for index, text in enumerate(lines) if text.startswith(f"{number}. ")), None)
+    if start is None:
+        return None
+    end = next((index for index in range(start + 1, len(lines)) if NUMBERED.match(lines[index])), len(lines))
+    return "\n".join(lines[start:end])[len(number) + 2 :].rstrip()
+
+
+def parts(text):
+    """An entry's labelled lines that have text, by lowercase label, and its question: the text after
+    the last labelled line. A line between two labelled lines continues the one above it."""
+    found, loose, last = {}, [], None
+    for text_line in text.splitlines()[1:]:
+        match = LABEL.fullmatch(text_line.strip())
+        if not match:
+            loose.append(text_line.strip())
+            continue
+        if last:
+            found[last] = " ".join(filter(None, [found.get(last), *loose]))
+        last, loose = match[1].lower(), []
+        found[last] = match[2]
+    found = {label: value for label, value in found.items() if value}
+    found["question"] = "\n".join(loose).strip()
+    return found
 
 
 def numbers(text):
@@ -109,7 +169,7 @@ def internal(text, orders_text):
 
 def open_items(state, by_name):
     """Open items in item order, an item's question before its results; items not in orders.md last."""
-    items = [item for item in state["items"] if item["state"] in OPEN]
+    items = [item for item in state["items"] if item["state"] == "open"]
     return sorted(items, key=lambda item: (by_name.get(item.get("item"), float("inf")), item["kind"] != "decision"))
 
 
@@ -124,8 +184,8 @@ def line(item, by_name):
 
 
 def compose(state, orders_text):
-    """The next message, or "" while no item is new or a sent question is still open."""
-    if not has_new(state) or any(item["state"] == "sent" for item in state["items"]):
+    """The next message, or "" while no open item is unpushed."""
+    if not has_new(state):
         return ""
     by_name = numbers(orders_text)
     items = open_items(state, by_name)
@@ -168,14 +228,16 @@ def remote_control_on(path):
 
 
 def has_new(state):
-    return any(item["state"] == "new" for item in state["items"])
+    return any(item["state"] == "open" and not item.get("pushed") for item in state["items"])
 
 
 def record_push(state, text):
-    """Mark the composed push as sent: open decisions become sent and results closed."""
+    """Mark the composed push as sent: open decisions become pushed and results closed."""
     for item in state["items"]:
-        if item["state"] in OPEN:
-            item["state"] = "sent" if item["kind"] == "decision" else "closed"
+        if item["state"] == "open":
+            item["pushed"] = True
+            if item["kind"] != "decision":
+                item["state"] = "closed"
     state.setdefault("sent", []).append({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "text": text})
 
 
@@ -195,7 +257,7 @@ def push_check(folder):
         text = compose(state, orders(folder))
         if not text:
             print(
-                "Push refused: nothing to send, because no item is new or Juan has not answered the last message.",
+                "Push refused: nothing to send, because no item is new.",
                 file=sys.stderr,
             )
             return 2
@@ -234,6 +296,14 @@ def stop_check(folder):
         return 0
 
 
+def target(value):
+    """A close argument, `<n>` or `<n>.<letter>`, as (number, letter or None)."""
+    match = TARGET.fullmatch(value)
+    if not match:
+        raise argparse.ArgumentTypeError(f"{value!r} is not <n> or <n>.<letter>")
+    return int(match[1]), match[2]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True)
@@ -246,8 +316,8 @@ def main():
     commands.add_parser("compose")
     commands.add_parser("list")
     close_parser = commands.add_parser("close")
-    close_parser.add_argument("numbers", nargs="+", type=int)
-    commands.add_parser("later")
+    close_parser.add_argument("targets", nargs="+", type=target)
+    close_parser.add_argument("--answer")
     drop_parser = commands.add_parser("drop")
     drop_parser.add_argument("--file")
     drop_parser.add_argument("refs", nargs="*")
@@ -273,11 +343,9 @@ def main():
     by_name = numbers(orders_text)
     names = {number: name for name, number in by_name.items()}
 
-    def question(name):
-        """The open question of the item with this name, or None."""
-        return next(
-            (i for i in state["items"] if i.get("item") == name and i["kind"] == "decision" and i["state"] in OPEN), None
-        )
+    def questions(name):
+        """The open questions of the item with this name, in the order added."""
+        return [i for i in state["items"] if i.get("item") == name and i["kind"] == "decision" and i["state"] == "open"]
 
     if options.command == "add":
         text = " ".join(" ".join(options.text).split())
@@ -285,22 +353,49 @@ def main():
         if count == 0 or count > MAX_WORDS:
             print(f"outbox: item has {count} words; the limit is {MAX_WORDS}", file=sys.stderr)
             return 1
-        if any(item["ref"] == options.ref for item in state["items"]):
+        old = next((item for item in state["items"] if item["ref"] == options.ref), None)
+        if old and old["state"] == "closed" and old.get("answer"):
+            print(f"already answered: {old['answer']}", file=sys.stderr)
+            return 1
+        if old:
             print("already in the outbox")
             return 0
         name = names.get(options.item)
         if name is None:
             print(f"outbox: no item {options.item} in orders.md", file=sys.stderr)
             return 1
+        item = {"ref": options.ref, "kind": options.kind, "item": name, "text": text, "state": "open"}
+        whole = entry(options.ref)
         if options.kind == "decision":
             word = internal(text, orders_text)
             if word:
                 print(f"outbox: {word!r} is a bare letter or an internal name; say it in plain words", file=sys.stderr)
                 return 1
-            if question(name):
-                print(f"outbox: item {options.item} already has an open question", file=sys.stderr)
+            if whole is None:
+                print(f"outbox: the entry at {options.ref} cannot be read", file=sys.stderr)
                 return 1
-        state["items"].append({"ref": options.ref, "kind": options.kind, "item": name, "text": text, "state": "new"})
+            if not whole.removeprefix("**").startswith("ASK JUAN"):
+                print(f"outbox: the entry at {options.ref} does not start with ASK JUAN", file=sys.stderr)
+                return 1
+            found = parts(whole)
+            missing = [
+                " or ".join(f"{label.capitalize()}:" for label in labels)
+                for labels in (("what",), ("found", "built"), ("yes",), ("no",))
+                if not any(label in found for label in labels)
+            ]
+            if missing:
+                print(f"outbox: the entry at {options.ref} lacks {', '.join(missing)}", file=sys.stderr)
+                return 1
+            item.update(found)
+            asked = questions(name)
+            if asked:
+                if not any(question.get("letter") for question in asked):
+                    asked[0]["letter"] = "a"
+                item["letter"] = chr(ord(max(question.get("letter", "a") for question in asked)) + 1)
+        elif whole is not None:
+            item["entry"] = whole
+        item.update(at=datetime.now(timezone.utc).isoformat(timespec="seconds"), pushed=False, shown=False)
+        state["items"].append(item)
         print("added")
     elif options.command == "compose":
         text = compose(state, orders_text)
@@ -312,16 +407,21 @@ def main():
             print(f"{line(item, by_name)} [{item['kind']}] {item['ref']} ({item['state']})")
         return 0
     elif options.command == "close":
-        questions = {number: question(names.get(number)) for number in options.numbers}
-        missing = [number for number, item in questions.items() if item is None]
-        if missing:
-            print(f"outbox: item {missing[0]} has no open question", file=sys.stderr)
-            return 1
-        close_refs(state, {item["ref"] for item in questions.values()})
-    elif options.command == "later":
-        for item in state["items"]:
-            if item["state"] == "sent":
-                item["state"] = "later"
+        chosen = []
+        for number, letter in options.targets:
+            asked = [question for question in questions(names.get(number)) if not letter or question.get("letter") == letter]
+            if not asked:
+                print(f"outbox: item {number}{'.' + letter if letter else ''} has no open question", file=sys.stderr)
+                return 1
+            if len(asked) > 1:
+                letters = ", ".join(f"{number}.{question.get('letter')}" for question in asked)
+                print(f"outbox: item {number} has several open questions: {letters}", file=sys.stderr)
+                return 1
+            chosen += asked
+        for question in chosen:
+            question["state"] = "closed"
+            if options.answer is not None:
+                question["answer"] = options.answer
     elif options.command == "drop":
         if not options.file and not options.refs:
             parser.error("drop needs refs or --file")
