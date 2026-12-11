@@ -821,6 +821,17 @@ def test_prompt_check_records_whether_juan_typed_the_turn_and_never_blocks(tmp_p
     assert turn(tmp_path) == {"typed": False, "displayed": ""}
 
 
+@pytest.mark.parametrize("text", [
+    "/loop ease pilot backstop tick: run the pilot's wake steps",
+    "<command-message>loop</command-message>\n<command-name>/loop</command-name>\n"
+    "<command-args>ease pilot backstop tick: run the pilot's wake steps</command-args>",
+])
+def test_a_backstop_tick_is_not_typed_by_juan(tmp_path, text):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    assert ok(prompt(tmp_path, text))
+    assert turn(tmp_path) == {"typed": False, "displayed": ""}
+
+
 def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
     pilot_outbox(tmp_path)
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))

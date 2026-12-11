@@ -75,7 +75,8 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     Control is on: that one stays open, so it is in every message until a push that held it was sent
     or a later passing reply shows it with Remote Control off.
   - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
-    starts with `<task-notification>`, the turn a background task's exit starts, and displayed, the
+    starts with `<task-notification>`, the turn a background task's exit starts, or holds
+    `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
     list this turn last showed, starts empty. It never blocks.
   - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
     with nothing, except a final batch that comes while an open item has shown false and compose
@@ -106,6 +107,7 @@ import watcher  # noqa: E402
 
 MAX_WORDS = 14
 SESSION_LINK = "https://claude.ai/code/session_"
+BACKSTOP = "ease pilot backstop tick"
 STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
 NUMBERED = re.compile(r"\d+\. ")
 LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
@@ -349,7 +351,8 @@ def stop_check(folder, hook):
 
 
 def prompt_check(folder, hook):
-    typed = not str(hook.get("prompt") or "").startswith("<task-notification>")
+    prompt = str(hook.get("prompt") or "")
+    typed = not (prompt.startswith("<task-notification>") or BACKSTOP in prompt)
     write(folder, "turn.json", {"typed": typed, "displayed": ""})
     return 0
 
