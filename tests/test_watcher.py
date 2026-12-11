@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -441,10 +441,12 @@ def test_slot_walks_back_to_the_latest_scheduled_time():
 
 
 def day_folder(tmp_path, orders, questions=()):
-    """A pilot folder with orders.md and an outbox holding (item name, kind, state) entries."""
+    """A pilot folder with orders.md and an outbox holding (item name, kind, state) entries.
+
+    A fourth element is a dict of more fields for the entry, like at and pushed."""
     (tmp_path / "orders.md").write_text(orders)
-    items = [{"ref": f"r{i}", "kind": kind, "item": name, "text": "?", "state": state}
-             for i, (name, kind, state) in enumerate(questions)]
+    items = [{"ref": f"r{i}", "kind": kind, "item": name, "text": "?", "state": state, **(more[0] if more else {})}
+             for i, (name, kind, state, *more) in enumerate(questions)]
     (tmp_path / "outbox.json").write_text(json.dumps({"items": items}))
     return tmp_path
 
@@ -501,8 +503,9 @@ def test_each_open_question_state_counts_as_waiting_on_juan(tmp_path):
     items = load_watcher().items
     orders = "## 1. Login page\n## 2. Deploy\n## 3. Report\n## 4. Summary\n"
     questions = [("Login page", "decision", "new"), ("Deploy", "decision", "sent"),
-                 ("Report", "decision", "later"), ("Summary", "decision", "closed")]
-    news, state = items(day_folder(tmp_path, orders, questions), None, {}, NOW)
+                 ("Report", "decision", "later"), ("Summary", "decision", "closed"),
+                 ("Backup", "decision", "open")]
+    news, state = items(day_folder(tmp_path, orders + "## 5. Backup\n", questions), None, {}, NOW)
     assert state["lost"] == {"Summary": 1}
 
 
@@ -536,6 +539,177 @@ def test_the_watcher_reports_a_lost_item_within_two_polls_and_once(setup):
     assert still_running(watcher)
     setup.orders("# Day 2026-12-07\n## 1. Login page\n- [login-v2] ws: build the login page\n")
     assert finish(watcher) == "item 1. Login page is not moving, not waiting on Juan and not waiting on a time\n"
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_a_paused_order_with_no_open_question_is_never_lost(tmp_path):
+    watcher = load_watcher()
+    orders = (
+        "## 1. Login page\n# paused 2026-12-07 10:00: - [login] ws: build the login page\n"
+        "## 2. Deploy\n# paused 2026-12-07 10:00: - [deploy] ws: deploy it\n- [deploy-2] ws: deploy it again\n"
+        "## 3. Old thing (closed)\n# paused 2026-12-07 09:00: - [old] ws: old thing\n"
+    )
+    assert [(name, paused) for _, name, _, _, paused in watcher.day(orders)] == [
+        ("Login page", True), ("Deploy", False), ("Old thing", False),
+    ]
+    folder = day_folder(tmp_path, orders)
+    news, state = watcher.items(folder, None, {}, NOW)
+    for _ in range(3):
+        news, state = watcher.items(folder, state, {}, NOW)
+        assert not any("Login page" in line for line in news)
+    assert state["lost"] == {"Deploy": 4}
+
+
+def test_the_open_heading_wins_over_a_closed_one_of_the_same_name(tmp_path):
+    items = load_watcher().items
+    orders = "## 1. Deploy (closed)\n# done 2026-12-07 10:00: - [deploy] ws: deploy it\n## 2. Deploy\n{order}"
+    folder = day_folder(tmp_path, orders.format(order=""), [("Deploy", "decision", "open")])
+    news, state = items(folder, {}, {}, NOW)
+    assert (news, state) == ([], {"lost": {}, "closed_open": []})
+    (folder / "outbox.json").write_text(json.dumps({"items": []}))
+    news, state = items(folder, state, {}, NOW)
+    news, state = items(folder, state, {}, NOW)
+    assert news == ["item 2. Deploy is not moving, not waiting on Juan and not waiting on a time"]
+    (folder / "orders.md").write_text(orders.format(order="- [deploy-2] ws: deploy it again\n"))
+    news, state = items(folder, state, {OWN: {"name": "pilot-deploy-2", "state": "busy"}}, NOW)
+    assert (news, state) == ([], {"lost": {}, "closed_open": []})
+
+
+STUCK = f"session pilot-login ({WORKER}) is stuck: idle on a pending wait for 15 minutes\n"
+
+
+def age(path, minutes):
+    at = time.time() - minutes * 60
+    os.utime(path, (at, at))
+
+
+def test_a_worker_idle_on_a_pending_wait_for_15_minutes_is_news_once_per_stretch(setup):
+    path = setup.transcript(WORKER, '{"content": "Command running in background with ID: b1"}')
+    age(path, 14)
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.baseline()
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    assert still_running(watcher)
+    age(path, 16)
+    assert finish(watcher) == STUCK
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    append(path, '{"content": "still waiting"}')
+    assert still_running(watcher)
+    assert inbox(setup) == []
+    age(path, 16)
+    assert finish(watcher) == STUCK
+
+
+def test_a_stuck_worker_that_stops_waiting_can_be_reported_again(setup):
+    path = setup.transcript(WORKER, '{"content": "Command running in background with ID: b1"}')
+    age(path, 16)
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    watcher = setup.baseline()
+    assert finish(watcher) == STUCK
+    assert json.loads((setup.dir / "watcher-state.json").read_text())["stuck"] == [WORKER]
+    (setup.dir / "inbox.txt").write_text("")
+    setup.agents((WORKER, "pilot-login", "working", "busy"))
+    watcher = setup.start()
+    assert still_running(watcher)
+    assert json.loads((setup.dir / "watcher-state.json").read_text())["stuck"] == []
+    setup.agents((WORKER, "pilot-login", "working", "idle"))
+    age(path, 16)
+    assert finish(watcher) == STUCK
+
+
+def test_a_busy_worker_or_one_with_nothing_pending_is_never_stuck(setup):
+    waiting = setup.transcript(WORKER, '{"content": "Command running in background with ID: b1"}')
+    done = setup.transcript(HANDED, '{"content": "nothing in the background"}')
+    age(waiting, 60)
+    age(done, 60)
+    setup.agents((WORKER, "pilot-login", "working", "busy"), (HANDED, "pilot-qa", "idle", "idle"))
+    watcher = setup.baseline()
+    assert still_running(watcher)
+    stop(watcher)
+    assert not (setup.dir / "inbox.txt").exists()
+
+
+CLAUDE_URL = "https://claude.ai/code/session_01abc"
+UTC_NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+
+def stamp(at):
+    return at.isoformat(timespec="seconds")
+
+
+def remote_control(setup, url):
+    """The pilot's own transcript, whose last remote_session_change links url."""
+    setup.transcript(PILOT, json.dumps({"type": "attachment", "attachment": {"type": "remote_session_change", "url": url}}))
+
+
+def unpushed_folder(setup, *minutes_ago):
+    """The pilot folder with one unpushed question per age, r0, r1, ..., and a pushed one and a closed one."""
+    questions = [("Deploy", "decision", "open", {"at": stamp(UTC_NOW - timedelta(minutes=m)), "pushed": False})
+                 for m in minutes_ago]
+    old = {"at": stamp(UTC_NOW - timedelta(hours=2))}
+    questions += [("Deploy", "decision", "open", {**old, "pushed": True}),
+                  ("Deploy", "result", "closed", {**old, "pushed": False})]
+    return day_folder(setup.dir, "## 1. Deploy\n", questions)
+
+
+def test_an_item_unpushed_for_10_minutes_is_news_and_again_every_10_minutes(setup):
+    unpushed = load_watcher().unpushed
+    remote_control(setup, CLAUDE_URL)
+    folder = unpushed_folder(setup, 10, 9)
+    assert unpushed(folder, None, UTC_NOW) == ([], {"unpushed": {}})
+    news, state = unpushed(folder, {}, UTC_NOW)
+    assert news == ["outbox item r0 is still unpushed after 10 minutes"]
+    assert state == {"unpushed": {"r0": stamp(UTC_NOW)}}
+    news, state = unpushed(folder, state, UTC_NOW + timedelta(minutes=1))
+    assert news == ["outbox item r1 is still unpushed after 10 minutes"]
+    news, state = unpushed(folder, state, UTC_NOW + timedelta(minutes=9))
+    assert news == []
+    news, state = unpushed(folder, state, UTC_NOW + timedelta(minutes=10))
+    assert news == ["outbox item r0 is still unpushed after 10 minutes"]
+    assert state == {"unpushed": {"r0": stamp(UTC_NOW + timedelta(minutes=10)), "r1": stamp(UTC_NOW + timedelta(minutes=1))}}
+
+
+def test_an_unpushed_result_and_an_old_new_item_are_news(setup):
+    unpushed = load_watcher().unpushed
+    remote_control(setup, CLAUDE_URL)
+    at = {"at": stamp(UTC_NOW - timedelta(minutes=30))}
+    folder = day_folder(setup.dir, "## 1. Deploy\n", [
+        ("Deploy", "result", "open", {**at, "pushed": False}),
+        ("Deploy", "decision", "new", at),
+        ("Deploy", "decision", "sent", at),
+        ("Deploy", "decision", "open", {"pushed": False}),
+    ])
+    news, state = unpushed(folder, {}, UTC_NOW)
+    assert news == [f"outbox item {ref} is still unpushed after 10 minutes" for ref in ("r0", "r1", "r3")]
+
+
+def test_with_remote_control_off_or_nothing_unpushed_there_is_no_unpushed_news(setup):
+    unpushed = load_watcher().unpushed
+    told = {"unpushed": {"r0": stamp(UTC_NOW - timedelta(minutes=30))}}
+    folder = unpushed_folder(setup, 60)
+    assert unpushed(folder, told, UTC_NOW) == ([], told)
+    remote_control(setup, "")
+    assert unpushed(folder, told, UTC_NOW) == ([], told)
+    remote_control(setup, CLAUDE_URL)
+    assert unpushed(unpushed_folder(setup), told, UTC_NOW) == ([], {"unpushed": {}})
+    (folder / "outbox.json").unlink()
+    assert unpushed(folder, told, UTC_NOW) == ([], {"unpushed": {}})
+    (folder / "outbox.json").write_text("{not json")
+    assert unpushed(folder, told, UTC_NOW) == ([], {"unpushed": {}})
+
+
+def test_the_watcher_reports_an_unpushed_item_after_the_baseline_poll(setup):
+    remote_control(setup, CLAUDE_URL)
+    at = stamp(datetime.now(timezone.utc) - timedelta(minutes=11))
+    day_folder(setup.dir, "## 1. Deploy\n", [("Deploy", "decision", "open", {"at": at, "pushed": False})])
+    assert finish(setup.baseline()) == "outbox item r0 is still unpushed after 10 minutes\n"
+    assert inbox(setup) == ["outbox item r0 is still unpushed after 10 minutes"]
     (setup.dir / "inbox.txt").write_text("")
     watcher = setup.start()
     assert still_running(watcher)

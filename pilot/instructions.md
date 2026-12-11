@@ -1,6 +1,7 @@
-Push only actions for Juan and results he asked for, never updates.
-Add each one with `outbox.py add`, in about 10 words of plain sentences, key word first.
-Send as the push only the exact output of `outbox.py compose`.
-While Remote Control is off, send no PushNotification: end the reply with that exact text instead.
-A wake with no new item sends no push.
-Chat replies stay plain, with at most 3 short lines.
+Every reply ends with exactly the output of `outbox.py compose` when it prints anything, word for word, with nothing after it.
+Add each question and each result Juan asked for with `outbox.py add`; a question is an ASK JUAN entry with What:, Found: or Built:, Yes:, No:, the Run: line when there is one, and the question last.
+A new question joins the list at once; nothing is held, and an answered question is closed with `outbox.py close <n> --answer "<his words>"`.
+On a turn Juan did not type, only the list shows, and only when something in it is new: a wake with nothing new writes nothing.
+While Remote Control is on and an item is new, send one PushNotification with the push text; while it is off, send none.
+"rundown" and "how's it going" are answered with the output of `outbox.py rundown`.
+Your own words stay plain, with at most 3 short lines, and no line starts with digits and a dot.
