@@ -36,8 +36,11 @@ A letter is stored on the item and never changes. A lone question has none.
                                            answer on it. <n> alone is refused, naming the letters,
                                            when the item has several open questions
   drop <ref>... | drop --file <path>       closes refs, or every ref starting with <path>#
-  push-check                               PreToolUse hook for PushNotification
   stop-check                               Stop hook
+  prompt-check                             UserPromptSubmit hook
+  display-check                            MessageDisplay hook
+  push-check                               PreToolUse hook for PushNotification
+  push-result                              PostToolUse hook for PushNotification
   remote-control <config_dir> <session_id> prints on or off for that session's transcript
 
 Every item line that code prints starts with the marker of its order: `🔳 <n>` for an open order,
@@ -62,12 +65,28 @@ you, when the order has an open question; waits until <time>; moving; not moving
 on a time and moving are read as watcher.py reads them, with the sessions of <dir>/watcher-state.json;
 a missing or unreadable snapshot means no session is moving.
 
-Both hooks read the hook JSON on stdin and allow everything in a session whose id is not the
-content of <dir>/pilot.session. push-check refuses (exit 2) any push that is not exactly the
-push text, every push while no open item is unpushed, and every push while Remote Control is off;
-the exact push is recorded as sent: its questions are marked pushed and its results closed.
-stop-check blocks the stop while an open item is unpushed. While Remote Control is off, stop-check
-instead records a reply that contains the push text as the push.
+The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
+allows everything, with exit 0 and no output, in a session whose id is not the content of
+<dir>/pilot.session, and on any error, such as a state file it cannot read.
+  - stop-check passes when the list is empty. Otherwise it blocks the stop, with the whole list in
+    its reason, until last_assistant_message, with trailing whitespace stripped, ends with exactly
+    the output of compose. Nothing else in the reply is checked. When it passes, every open item
+    is marked shown and every open result is closed, except a result with pushed false while Remote
+    Control is on: that one stays open, so it is in every message until a push that held it was sent
+    or a later passing reply shows it with Remote Control off.
+  - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
+    starts with `<task-notification>`, the turn a background task's exit starts, and displayed, the
+    mark that the turn already showed the list, starts false. It never blocks.
+  - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
+    with nothing, except one: the first final batch of the turn that comes while an open item has
+    shown false is replaced by exactly the output of compose, and the turn is marked displayed.
+  - push-check refuses (exit 2) every push while Remote Control is off, every push while no open
+    item has pushed false, and any push that is not exactly the push text, which it then names. It
+    records nothing.
+  - push-result records a push only when the tool's answer has `pushSent: true`: every open item
+    whose short line the message held is marked pushed, each such result that was already shown is
+    closed, and the message is appended to `sent`. Any other answer records nothing, so the same
+    push is accepted again.
 Remote Control is off when the transcript's last remote_session_change url is not a claude.ai
 session link, when there is no such line, or when the transcript cannot be read.
 """
@@ -85,6 +104,7 @@ import watcher  # noqa: E402
 
 MAX_WORDS = 14
 SESSION_LINK = "https://claude.ai/code/session_"
+STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
 NUMBERED = re.compile(r"\d+\. ")
 LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
 LABEL = re.compile(rf"({'|'.join(LABELS)}):\s*(.*)")
@@ -107,11 +127,15 @@ def load(folder):
     return state
 
 
-def save(folder, state):
+def write(folder, name, data):
     os.makedirs(folder, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=folder, suffix=".tmp", delete=False) as file:
-        json.dump(state, file, indent=2)
-    os.replace(file.name, os.path.join(folder, "outbox.json"))
+        json.dump(data, file, indent=2)
+    os.replace(file.name, os.path.join(folder, name))
+
+
+def save(folder, state):
+    write(folder, "outbox.json", state)
 
 
 def orders(folder):
@@ -304,72 +328,99 @@ def remote_control_on(path):
     return isinstance(url, str) and url.startswith(SESSION_LINK)
 
 
-def has_new(state):
-    return any(item["state"] == "open" and not item.get("pushed") for item in state["items"])
-
-
-def record_push(state, text):
-    """Mark the composed push as sent: open decisions become pushed and results closed."""
+def stop_check(folder, hook):
+    state = load(folder)
+    text = compose(state, orders(folder))
+    if not text:
+        return 0
+    if not (hook.get("last_assistant_message") or "").rstrip().endswith(text):
+        print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
+        return 0
+    remote = remote_control_on(hook.get("transcript_path"))
     for item in state["items"]:
         if item["state"] == "open":
+            item["shown"] = True
+            if item["kind"] != "decision" and (item.get("pushed") or not remote):
+                item["state"] = "closed"
+    save(folder, state)
+    return 0
+
+
+def prompt_check(folder, hook):
+    typed = not str(hook.get("prompt") or "").startswith("<task-notification>")
+    write(folder, "turn.json", {"typed": typed, "displayed": False})
+    return 0
+
+
+def display_check(folder, hook):
+    with open(os.path.join(folder, "turn.json")) as file:
+        turn = json.load(file)
+    if turn["typed"]:
+        return 0
+    state = load(folder)
+    content = ""
+    unshown = any(item["state"] == "open" and not item.get("shown") for item in state["items"])
+    if hook.get("final") and not turn.get("displayed") and unshown:
+        content = compose(state, orders(folder))
+        write(folder, "turn.json", {**turn, "displayed": True})
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "MessageDisplay", "displayContent": content}}))
+    return 0
+
+
+def push_check(folder, hook):
+    if hook.get("tool_name") != "PushNotification":
+        return 0
+    if not remote_control_on(hook.get("transcript_path")):
+        print(
+            "Push refused: Remote Control is off, so send no push. "
+            "End your reply with exactly the output of outbox.py compose.",
+            file=sys.stderr,
+        )
+        return 2
+    state = load(folder)
+    if not any(item["state"] == "open" and not item.get("pushed") for item in state["items"]):
+        print("Push refused: nothing to send, because no item is new.", file=sys.stderr)
+        return 2
+    text = push_text(state, orders(folder))
+    if (hook.get("tool_input") or {}).get("message") != text:
+        print(f"Push refused: send exactly the composed push:\n{text}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def push_result(folder, hook):
+    if hook.get("tool_name") != "PushNotification" or hook["tool_response"].get("pushSent") is not True:
+        return 0
+    text = hook["tool_input"]["message"]
+    state = load(folder)
+    by_name = numbers(orders(folder))
+    held = text.splitlines()
+    for item in state["items"]:
+        if item["state"] == "open" and line(item, by_name) in held:
             item["pushed"] = True
-            if item["kind"] != "decision":
+            if item["kind"] != "decision" and item.get("shown"):
                 item["state"] = "closed"
     state.setdefault("sent", []).append({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "text": text})
+    save(folder, state)
+    return 0
 
 
-def push_check(folder):
+HOOKS = {
+    "stop-check": stop_check,
+    "prompt-check": prompt_check,
+    "display-check": display_check,
+    "push-check": push_check,
+    "push-result": push_result,
+}
+
+
+def run_hook(folder, check):
+    """Runs a hook on the JSON of stdin. Outside the pilot session, and on any error, it allows
+    everything: exit 0 with no output."""
     try:
         hook = json.load(sys.stdin)
-        if hook.get("tool_name") != "PushNotification" or not is_pilot(folder, hook):
-            return 0
-        if not remote_control_on(hook.get("transcript_path")):
-            print(
-                "Push refused: Remote Control is off, so send no push. "
-                "End your reply with exactly the output of outbox.py compose.",
-                file=sys.stderr,
-            )
-            return 2
-        state = load(folder)
-        text = push_text(state, orders(folder))
-        if not has_new(state):
-            print(
-                "Push refused: nothing to send, because no item is new.",
-                file=sys.stderr,
-            )
-            return 2
-        if (hook.get("tool_input") or {}).get("message") != text:
-            print(f"Push refused: send exactly the composed push:\n{text}", file=sys.stderr)
-            return 2
-        record_push(state, text)
-        save(folder, state)
-        return 0
-    except Exception as error:
-        print(f"Push refused: outbox error ({' '.join(str(error).split()) or type(error).__name__})", file=sys.stderr)
-        return 2
-
-
-def stop_check(folder):
-    try:
-        hook = json.load(sys.stdin)
-        if not is_pilot(folder, hook):
-            return 0
-        state = load(folder)
-        text = push_text(state, orders(folder))
-        if not has_new(state):
-            return 0
-        if remote_control_on(hook.get("transcript_path")):
-            reason = f"The outbox has an unsent new item. Call PushNotification with exactly this message:\n{text}"
-        elif text in (hook.get("last_assistant_message") or ""):
-            record_push(state, text)
-            save(folder, state)
-            return 0
-        else:
-            reason = f"Remote Control is off, so send no PushNotification. End your reply with exactly this text:\n{text}"
-        print(json.dumps({"decision": "block", "reason": reason}))
-        return 0
-    except Exception as error:
-        print(f"outbox: stop-check error, stop allowed ({error})", file=sys.stderr)
+        return check(folder, hook) if is_pilot(folder, hook) else 0
+    except Exception:
         return 0
 
 
@@ -399,17 +450,15 @@ def main():
     drop_parser = commands.add_parser("drop")
     drop_parser.add_argument("--file")
     drop_parser.add_argument("refs", nargs="*")
-    commands.add_parser("push-check")
-    commands.add_parser("stop-check")
+    for name in HOOKS:
+        commands.add_parser(name)
     remote_parser = commands.add_parser("remote-control")
     remote_parser.add_argument("config_dir")
     remote_parser.add_argument("session_id")
     options = parser.parse_args()
 
-    if options.command == "push-check":
-        return push_check(options.dir)
-    if options.command == "stop-check":
-        return stop_check(options.dir)
+    if options.command in HOOKS:
+        return run_hook(options.dir, HOOKS[options.command])
     if options.command == "remote-control":
         pattern = os.path.join(os.path.expanduser(options.config_dir), "projects", "*", f"{options.session_id}.jsonl")
         matches = glob.glob(pattern)

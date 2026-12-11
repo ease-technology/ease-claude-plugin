@@ -639,10 +639,28 @@ def with_transcript(folder, payload, transcript_path):
     return payload
 
 
+def off(folder):
+    return transcript(folder, None)
+
+
 def push(folder, message, session_id=PILOT, tool_name="PushNotification", transcript_path=ON):
     payload = {"session_id": session_id, "hook_event_name": "PreToolUse", "tool_name": tool_name,
                "tool_input": {"message": message}}
     return hook(folder, "push-check", with_transcript(folder, payload, transcript_path))
+
+
+SENT = {"pushSent": True, "localSent": True}
+NOT_SENT = {"pushSent": False, "localSent": False, "disabledReason": "user_present"}
+
+
+def answer(folder, message, response, session_id=PILOT):
+    """The hook after the PushNotification call. A dict response gets the message and sentAt the tool
+    adds, as in docs/pilot-hooks-spike.md finding 6; any other response is passed as it is."""
+    if isinstance(response, dict):
+        response = {"message": message, **response, "sentAt": "2026-12-10T11:45:00.000Z"}
+    payload = {"session_id": session_id, "hook_event_name": "PostToolUse", "tool_name": "PushNotification",
+               "tool_input": {"message": message, "status": "proactive"}, "tool_response": response}
+    return hook(folder, "push-result", payload)
 
 
 def stop(folder, session_id=PILOT, stop_hook_active=False, transcript_path=ON, last_assistant_message=None):
@@ -652,120 +670,232 @@ def stop(folder, session_id=PILOT, stop_hook_active=False, transcript_path=ON, l
     return hook(folder, "stop-check", with_transcript(folder, payload, transcript_path))
 
 
+TASK_PROMPT = (
+    "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+    "<summary>Background command \"watch\" completed (exit code 0)</summary>\n</task-notification>"
+)
+
+
+def prompt(folder, text, session_id=PILOT):
+    return hook(folder, "prompt-check", {"session_id": session_id, "hook_event_name": "UserPromptSubmit", "prompt": text})
+
+
+def display(folder, final=True, index=0, delta="Checked the workers.", session_id=PILOT):
+    payload = {"session_id": session_id, "hook_event_name": "MessageDisplay", "turn_id": "t1", "message_id": "m1",
+               "index": index, "final": final, "delta": delta}
+    return hook(folder, "display-check", payload)
+
+
+def shown_as(result):
+    """The displayContent display-check returns, or None when it returns no replacement."""
+    assert (result.returncode, result.stderr) == (0, "")
+    if not result.stdout:
+        return None
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["hookEventName"] == "MessageDisplay"
+    return output["displayContent"]
+
+
+STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
+
+
+def blocked(result):
+    """The reason of a blocked stop, or None when the stop goes through."""
+    assert (result.returncode, result.stderr) == (0, "")
+    if not result.stdout:
+        return None
+    output = json.loads(result.stdout)
+    assert output["decision"] == "block"
+    return output["reason"]
+
+
+def the_list(folder):
+    """The output of compose, without the newline print adds."""
+    return outbox(folder, "compose").stdout.removesuffix("\n")
+
+
 def pilot_outbox(folder):
-    """A pilot folder with one new decision and one new result."""
+    """A pilot folder with one new decision and one new result. Returns the push text."""
     (folder / "pilot.session").write_text(PILOT + "\n")
     add(folder, "result", "r1", "Login PR is ready", item=2)
     add(folder, "decision", "d.md#1", "Merge PR 3?", item=1)
     return "2 need you\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?"
 
 
-def test_push_with_wrong_text_is_refused_with_the_composed_push(tmp_path):
-    composed = pilot_outbox(tmp_path)
+def ok(result):
+    return (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+# stop-check
+
+
+def test_stop_is_blocked_with_the_whole_list_until_the_reply_ends_with_it(tmp_path):
+    pilot_outbox(tmp_path)
+    listed = the_list(tmp_path)
+    assert listed == "🔳 2 Deploy: Login PR is ready\n\n🔳 1 Login page\n" + BLOCK.removesuffix("\n")
     before = (tmp_path / "outbox.json").read_bytes()
-    result = push(tmp_path, "Hey, PR 3 is waiting for you to merge it")
-    assert result.returncode == 2
-    assert result.stderr == f"Push refused: send exactly the composed push:\n{composed}\n"
+    for reply, active in [
+        (None, False),
+        ("Done.", True),
+        (listed + "\n\nThat is all.", False),
+        (listed.replace("Login PR is ready", "Login PR is  ready"), False),
+        (listed.removesuffix("Merge PR 3 into main?"), False),
+    ]:
+        for transcript_path in (ON, off(tmp_path)):
+            result = stop(tmp_path, stop_hook_active=active, last_assistant_message=reply, transcript_path=transcript_path)
+            assert blocked(result) == STOP_REASON + listed
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_exact_push_passes_and_is_recorded_as_sent(tmp_path):
+@pytest.mark.parametrize("reply", [
+    "{list}",
+    "{list}\n\n  \n",
+    "Did the deploy finish? Yes, see above.\n\n{list}",
+    "What do you think? See above for the question.\n{list}",
+])
+def test_a_reply_that_ends_with_the_list_passes_whatever_else_it_says(tmp_path, reply):
+    pilot_outbox(tmp_path)
+    result = stop(tmp_path, last_assistant_message=reply.format(list=the_list(tmp_path)))
+    assert ok(result)
+    assert all(item["shown"] for item in items(tmp_path).values())
+
+
+def test_an_empty_list_lets_the_stop_through(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    assert ok(stop(tmp_path))
+    pilot_outbox(tmp_path)
+    outbox(tmp_path, "drop", "r1", "d.md#1")
+    before = (tmp_path / "outbox.json").read_bytes()
+    assert ok(stop(tmp_path, last_assistant_message="Nothing needs you."))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_new_result_is_first_word_for_word_and_gone_after_the_reply_that_shows_it(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    (tmp_path / "r.md").write_text("1. **Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n")
+    add(tmp_path, "result", "r.md#1", "Deploy finished", item=2)
+    listed = the_list(tmp_path)
+    assert listed == (
+        "🔳 2 Deploy: Deploy finished\n**Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n\n"
+        "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+    )
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
+    assert states(tmp_path) == {"d.md#1": "open", "r.md#1": "closed"}
+    assert the_list(tmp_path) == "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+    assert items(tmp_path)["d.md#1"]["shown"] is True
+
+
+def test_a_result_already_pushed_closes_when_shown_with_remote_control_on(tmp_path):
     composed = pilot_outbox(tmp_path)
-    result = push(tmp_path, composed)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "" and result.stderr == ""
-    state = json.loads((tmp_path / "outbox.json").read_text())
+    assert ok(answer(tmp_path, composed, SENT))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
     assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
-    assert items(tmp_path)["d.md#1"]["pushed"] is True
-    assert [entry["text"] for entry in state["sent"]] == [composed]
-    assert state["sent"][0]["at"]
 
 
-def test_every_push_is_refused_while_no_item_is_new(tmp_path):
+def test_a_held_result_closes_when_a_later_reply_shows_it_with_remote_control_off(tmp_path):
+    pilot_outbox(tmp_path)
+    listed = the_list(tmp_path)
+    assert ok(stop(tmp_path, last_assistant_message=listed))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    assert the_list(tmp_path) == listed
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+# prompt-check and display-check
+
+
+def turn(folder):
+    return json.loads((folder / "turn.json").read_text())
+
+
+def test_prompt_check_records_whether_juan_typed_the_turn_and_never_blocks(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    assert ok(prompt(tmp_path, "8.a yes"))
+    assert turn(tmp_path) == {"typed": True, "displayed": False}
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert turn(tmp_path) == {"typed": False, "displayed": False}
+
+
+def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    for final, index in [(False, 0), (False, 1), (True, 2), (True, 0)]:
+        assert shown_as(display(tmp_path, final=final, index=index)) == ""
+
+
+def test_an_untyped_turn_shows_the_list_once_in_place_of_the_final_batch(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
+    add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    listed = the_list(tmp_path)
+    assert shown_as(display(tmp_path, final=False, index=0)) == ""
+    assert shown_as(display(tmp_path, final=False, index=1)) == ""
+    assert shown_as(display(tmp_path, final=True, index=2, delta=listed)) == listed
+    # the reply repeated after a stop-check block does not show it again
+    assert shown_as(display(tmp_path, final=False, index=0)) == ""
+    assert shown_as(display(tmp_path, final=True, index=1)) == ""
+    assert turn(tmp_path) == {"typed": False, "displayed": True}
+    assert ok(stop(tmp_path, last_assistant_message=listed))
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert shown_as(display(tmp_path, final=True)) == ""
+
+
+def test_a_typed_turn_gets_no_replacement(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "how's it going"))
+    for final in (False, True):
+        assert shown_as(display(tmp_path, final=final)) is None
+
+
+# push-check and push-result
+
+
+def test_push_check_accepts_only_the_push_of_every_open_item_and_records_nothing(tmp_path):
     composed = pilot_outbox(tmp_path)
-    assert push(tmp_path, composed).returncode == 0
-    for message in [composed, "1 need you\n🔳 1 Login page: Merge PR 3?", "Worker started"]:
+    add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
+    composed = composed.replace("2 need you", "3 need you") + "\n🔳 3 Old table: Drop the old table?"
+    before = (tmp_path / "outbox.json").read_bytes()
+    for message in [
+        "Hey, PR 3 is waiting for you to merge it",
+        "1 need you\n🔳 3 Old table: Drop the old table?",
+        composed.replace("3 need you", "2 need you"),
+        "\n".join(composed.splitlines()[:-1]),
+        composed + "\n",
+        composed + "\nAlso the deploy is done.",
+    ]:
         result = push(tmp_path, message)
         assert result.returncode == 2
-        assert result.stderr == "Push refused: nothing to send, because no item is new.\n"
+        assert result.stderr == f"Push refused: send exactly the composed push:\n{composed}\n"
+    assert ok(push(tmp_path, composed))
+    assert ok(push(tmp_path, composed))
+    assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_a_new_item_goes_out_at_once_with_the_unanswered_question(tmp_path):
-    composed = pilot_outbox(tmp_path)
-    assert push(tmp_path, composed).returncode == 0
-    add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
-    both = "2 need you\n🔳 1 Login page: Merge PR 3?\n🔳 3 Old table: Drop the old table?"
-    assert json.loads(stop(tmp_path).stdout) == {"decision": "block", "reason": ON_REASON + both}
-    assert push(tmp_path, "1 need you\n🔳 3 Old table: Drop the old table?").returncode == 2
-    assert push(tmp_path, both).returncode == 0
-    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open", "d.md#2": "open"}
-    assert (stop(tmp_path).returncode, stop(tmp_path).stdout) == (0, "")
-
-
-def test_push_is_refused_with_an_empty_outbox(tmp_path):
+def test_push_is_refused_when_no_open_item_is_unpushed(tmp_path):
     (tmp_path / "pilot.session").write_text(PILOT)
     result = push(tmp_path, "Worker restarted")
-    assert result.returncode == 2
-    assert result.stderr == "Push refused: nothing to send, because no item is new.\n"
+    assert (result.returncode, result.stderr) == (2, "Push refused: nothing to send, because no item is new.\n")
+    composed = pilot_outbox(tmp_path)
+    assert ok(answer(tmp_path, composed, SENT))
+    for message in [composed, "Worker started"]:
+        result = push(tmp_path, message)
+        assert (result.returncode, result.stderr) == (2, "Push refused: nothing to send, because no item is new.\n")
 
 
 def test_push_check_lets_other_tools_through(tmp_path):
     pilot_outbox(tmp_path)
-    result = push(tmp_path, "anything", tool_name="Bash")
-    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-
-
-def test_push_check_error_is_one_refusal_line(tmp_path):
-    (tmp_path / "pilot.session").write_text(PILOT)
-    (tmp_path / "outbox.json").write_text("{not json")
-    result = push(tmp_path, "anything")
-    assert result.returncode == 2
-    assert result.stderr.startswith("Push refused: outbox error (")
-    assert result.stderr.count("\n") == 1
-
-
-def test_stop_is_blocked_while_a_new_item_exists_and_passes_once_sent(tmp_path):
-    composed = pilot_outbox(tmp_path)
-    for active in [False, True]:
-        result = stop(tmp_path, stop_hook_active=active)
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout) == {
-            "decision": "block",
-            "reason": "The outbox has an unsent new item. Call PushNotification with exactly this message:\n"
-            + composed,
-        }
-    assert push(tmp_path, composed).returncode == 0
-    result = stop(tmp_path)
-    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-
-
-def test_stop_check_error_lets_the_stop_through(tmp_path):
-    (tmp_path / "pilot.session").write_text(PILOT)
-    (tmp_path / "outbox.json").write_text("{not json")
-    result = stop(tmp_path)
-    assert result.returncode == 0
-    assert result.stdout == ""
-    assert result.stderr
-
-
-def test_hooks_allow_everything_outside_the_pilot_session(tmp_path):
-    pilot_outbox(tmp_path)
-    before = (tmp_path / "outbox.json").read_bytes()
-    for result in [push(tmp_path, "anything", session_id="other"), stop(tmp_path, session_id="other")]:
-        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-    (tmp_path / "pilot.session").unlink()
-    for result in [push(tmp_path, "anything"), stop(tmp_path)]:
-        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-    assert (tmp_path / "outbox.json").read_bytes() == before
+    assert ok(push(tmp_path, "anything", tool_name="Bash"))
 
 
 REMOTE_CONTROL_REFUSAL = (
     "Push refused: Remote Control is off, so send no push. "
     "End your reply with exactly the output of outbox.py compose.\n"
 )
-OFF_REASON = "Remote Control is off, so send no PushNotification. End your reply with exactly this text:\n"
-ON_REASON = "The outbox has an unsent new item. Call PushNotification with exactly this message:\n"
-
 OFF_TRANSCRIPTS = {
     "url null": lambda folder: transcript(folder, None),
     "other url": lambda folder: transcript(folder, "https://example.com/code/session_abc"),
@@ -773,15 +903,6 @@ OFF_TRANSCRIPTS = {
     "missing file": lambda folder: str(folder / "missing.jsonl"),
     "no transcript_path": lambda folder: None,
 }
-
-
-def off(folder):
-    return transcript(folder, None)
-
-
-def without_at(state):
-    """The state without its times: the `at` of every item and of every sent message."""
-    return {key: [{k: v for k, v in entry.items() if k != "at"} for entry in entries] for key, entries in state.items()}
 
 
 @pytest.mark.parametrize("off_transcript", OFF_TRANSCRIPTS.values(), ids=OFF_TRANSCRIPTS.keys())
@@ -794,47 +915,116 @@ def test_push_is_refused_while_remote_control_is_off(tmp_path, off_transcript):
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_remote_control_off_stop_asks_for_the_push_in_the_reply_and_passes_once_it_is_there(tmp_path):
+@pytest.mark.parametrize("response", [
+    NOT_SENT,
+    {"pushSent": False, "localSent": True, "disabledReason": "no_transport"},
+    {"localSent": True},
+    "Error: the tool failed",
+    None,
+], ids=["user present", "no transport", "no pushSent", "error text", "no answer"])
+def test_a_push_not_sent_records_nothing_and_is_accepted_again(tmp_path, response):
     composed = pilot_outbox(tmp_path)
     before = (tmp_path / "outbox.json").read_bytes()
-    result = stop(tmp_path, transcript_path=off(tmp_path))
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"decision": "block", "reason": OFF_REASON + composed}
+    assert ok(push(tmp_path, composed))
+    assert ok(answer(tmp_path, composed, response))
     assert (tmp_path / "outbox.json").read_bytes() == before
-    result = stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message="Two things need you.\n" + composed)
-    assert (result.returncode, result.stdout) == (0, "")
-    result = stop(tmp_path, transcript_path=off(tmp_path))
-    assert (result.returncode, result.stdout) == (0, "")
+    assert ok(push(tmp_path, composed))
 
 
-def test_chat_push_is_recorded_like_a_real_push(tmp_path):
-    chat, real = tmp_path / "chat", tmp_path / "real"
-    chat.mkdir()
-    real.mkdir()
-    composed = pilot_outbox(chat)
-    assert pilot_outbox(real) == composed
-    assert stop(chat, transcript_path=off(chat), last_assistant_message="Two things need you.\n" + composed).stdout == ""
-    assert push(real, composed).returncode == 0
-    state = json.loads((chat / "outbox.json").read_text())
-    assert states(chat) == {"r1": "closed", "d.md#1": "open"}
+def test_a_sent_push_marks_every_item_it_held_as_pushed(tmp_path):
+    composed = pilot_outbox(tmp_path)
+    assert ok(push(tmp_path, composed))
+    assert ok(answer(tmp_path, composed, SENT))
+    state = json.loads((tmp_path / "outbox.json").read_text())
+    assert {ref: item["pushed"] for ref, item in items(tmp_path).items()} == {"r1": True, "d.md#1": True}
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
     assert [entry["text"] for entry in state["sent"]] == [composed]
     assert state["sent"][0]["at"]
-    assert without_at(state) == without_at(json.loads((real / "outbox.json").read_text()))
-    assert outbox(chat, "list").stdout == "🔳 1 Login page: Merge PR 3? [decision] d.md#1 (open)\n"
-    assert outbox(chat, "close", "1").returncode == 0
-    assert states(chat) == {"r1": "closed", "d.md#1": "closed"}
-
-
-def test_remote_control_on_later_pushes_every_open_item(tmp_path):
-    composed = pilot_outbox(tmp_path)
-    assert stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=composed).stdout == ""
     add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
-    later = "2 need you\n🔳 1 Login page: Merge PR 3?\n🔳 3 Old table: Drop the old table?"
-    result = stop(tmp_path)
-    assert json.loads(result.stdout) == {"decision": "block", "reason": ON_REASON + later}
-    result = push(tmp_path, later)
-    assert result.returncode == 0, result.stderr
-    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open", "d.md#2": "open"}
+    both = composed.replace("2 need you", "3 need you") + "\n🔳 3 Old table: Drop the old table?"
+    assert ok(push(tmp_path, both))
+
+
+def test_the_replay_of_juans_morning_ends_with_one_push_of_everything_and_five_whole_blocks(tmp_path):
+    """2026-12-10 from 11:45, Remote Control on: one push the tool refused, then five questions and
+    one result added. The push that goes out holds all six and the message holds five whole blocks."""
+    day(tmp_path, "# Day 2026-12-10\n" + "".join(f"## {n}. Order {n}\n- [order-{n}] ease: do {n}\n" for n in range(1, 7)))
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    first = "1 need you\n🔳 1 Order 1: Merge PR 3?"
+    assert ok(push(tmp_path, first))
+    assert ok(answer(tmp_path, first, NOT_SENT))
+    for n in range(2, 6):
+        add(tmp_path, "decision", f"d.md#{n}", f"Merge PR {n + 2}?", item=n)
+    add(tmp_path, "result", "r6", "Backup finished", item=6)
+    composed = "\n".join(
+        ["6 need you", "🔳 6 Order 6: Backup finished"] + [f"🔳 {n} Order {n}: Merge PR {n + 2}?" for n in range(1, 6)]
+    )
+    assert push(tmp_path, first).returncode == 2
+    assert ok(push(tmp_path, composed))
+    assert ok(answer(tmp_path, composed, SENT))
+    assert all(item["pushed"] for item in items(tmp_path).values())
+    blocks = the_list(tmp_path).split("\n\n")
+    assert blocks == ["🔳 6 Order 6: Backup finished"] + [f"🔳 {n} Order {n}\n" + BLOCK.removesuffix("\n") for n in range(1, 6)]
+
+
+def test_a_result_whose_push_was_refused_stays_in_every_message_and_push_until_one_is_sent(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "result", "r1", "Login PR is ready", item=2)
+    composed = "1 need you\n🔳 2 Deploy: Login PR is ready"
+    assert ok(push(tmp_path, composed))
+    assert ok(answer(tmp_path, composed, NOT_SENT))
+    listed = the_list(tmp_path)
+    assert listed == "🔳 2 Deploy: Login PR is ready"
+    for _ in range(2):
+        assert ok(stop(tmp_path, last_assistant_message=listed))
+        assert states(tmp_path) == {"r1": "open"}
+        assert the_list(tmp_path) == listed
+        assert ok(push(tmp_path, composed))
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    retry = "2 need you\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?"
+    assert push(tmp_path, composed).returncode == 2
+    assert ok(push(tmp_path, retry))
+    assert ok(answer(tmp_path, retry, SENT))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+    assert the_list(tmp_path) == "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+
+
+# every hook outside the pilot session and on an error
+
+
+def every_hook(folder, session_id=PILOT):
+    composed = "2 need you\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?"
+    return [
+        stop(folder, session_id=session_id),
+        prompt(folder, TASK_PROMPT, session_id=session_id),
+        display(folder, session_id=session_id),
+        push(folder, "anything", session_id=session_id),
+        answer(folder, composed, SENT, session_id=session_id),
+    ]
+
+
+def test_hooks_allow_everything_outside_the_pilot_session(tmp_path):
+    pilot_outbox(tmp_path)
+    before = (tmp_path / "outbox.json").read_bytes()
+    assert all(ok(result) for result in every_hook(tmp_path, session_id="other"))
+    (tmp_path / "pilot.session").unlink()
+    assert all(ok(result) for result in every_hook(tmp_path))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+    assert not (tmp_path / "turn.json").exists()
+
+
+def test_hooks_allow_everything_when_they_cannot_read_their_state(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    day(tmp_path)
+    assert ok(display(tmp_path))
+    (tmp_path / "outbox.json").write_text("{not json")
+    (tmp_path / "turn.json").write_text(json.dumps({"typed": False, "displayed": False}))
+    assert all(ok(result) for result in every_hook(tmp_path))
+    (tmp_path / "turn.json").unlink()
+    (tmp_path / "turn.json").mkdir()
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert (tmp_path / "outbox.json").read_text() == "{not json"
 
 
 def test_remote_control_command_reads_the_session_transcript(tmp_path):
@@ -846,12 +1036,3 @@ def test_remote_control_command_reads_the_session_transcript(tmp_path):
         assert (result.returncode, result.stdout) == (0, expected), result.stderr
     result = outbox(tmp_path, "remote-control", str(tmp_path), "missing")
     assert (result.returncode, result.stdout) == (0, "off\n"), result.stderr
-
-
-def test_stop_check_error_lets_the_stop_through_while_remote_control_is_off(tmp_path):
-    (tmp_path / "pilot.session").write_text(PILOT)
-    (tmp_path / "outbox.json").write_text("{not json")
-    result = stop(tmp_path, transcript_path=off(tmp_path))
-    assert result.returncode == 0
-    assert result.stdout == ""
-    assert result.stderr
