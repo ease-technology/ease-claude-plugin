@@ -1,8 +1,10 @@
+import importlib.util
 import itertools
 import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1053,3 +1055,129 @@ def test_remote_control_command_reads_the_session_transcript(tmp_path):
         assert (result.returncode, result.stdout) == (0, expected), result.stderr
     result = outbox(tmp_path, "remote-control", str(tmp_path), "missing")
     assert (result.returncode, result.stdout) == (0, "off\n"), result.stderr
+
+
+# the ticket's end-to-end check
+
+
+E2E_DAY = (
+    "# Day 2026-12-10\n"
+    "## 1. Login page\n- [login-page] ease: build the login page\n"
+    "## 2. Deploy\n# paused 2026-12-10 10:00: - [deploy] ease: deploy it\n"
+    "## 3. Old table (closed)\n# done 2026-12-10 09:00: - [old-table] ease: drop it\n"
+)
+E2E_DECISIONS = (
+    "# Pilot\n\n"
+    "1. **ASK JUAN: deploy to production.**\n"
+    "   What: the deploy of release 12.\n"
+    "   Found: staging has run it for two days with no errors.\n"
+    "   Yes: release 12 goes live for every client.\n"
+    "   No: it stays on staging.\n"
+    "   Run: `./deploy.sh prod`\n"
+    "   Deploy release 12 to production?\n"
+    "2. **ASK JUAN: keep the old backups.**\n"
+    "   What: the backups of the old table.\n"
+    "   Built: a script that moves them to cold storage.\n"
+    "   Yes: they move to cold storage.\n"
+    "   No: they are deleted.\n"
+    "   Keep the old backups?\n"
+    "3. **ASK JUAN: pause the deploy until Monday.**\n"
+    "   What: the deploy order.\n"
+    "   Found: the client asked for no changes this week.\n"
+    "   Yes: the deploy waits until Monday.\n"
+    "   Pause the deploy until Monday?\n"
+    "4. **ASK JUAN: merge PR 3.**\n"
+    "   What: PR 3, the new login page.\n"
+    "   Found: all 40 tests pass.\n"
+    "   Yes: it goes live for every client.\n"
+    "   No: it stays on the branch.\n"
+    "   Merge PR 3 into main?\n"
+)
+DEPLOY_A = (
+    "🔳 2.a Deploy, paused\n"
+    "What: the deploy of release 12.\n"
+    "Found: staging has run it for two days with no errors.\n"
+    "Yes: release 12 goes live for every client.\n"
+    "No: it stays on staging.\n"
+    "Run: `./deploy.sh prod`\n"
+    "Deploy release 12 to production?"
+)
+DEPLOY_B = (
+    "🔳 2.b Deploy, paused\n"
+    "What: the backups of the old table.\n"
+    "Built: a script that moves them to cold storage.\n"
+    "Yes: they move to cold storage.\n"
+    "No: they are deleted.\n"
+    "Keep the old backups?"
+)
+LOGIN = (
+    "🔳 1 Login page\n"
+    "What: PR 3, the new login page.\n"
+    "Found: all 40 tests pass.\n"
+    "Yes: it goes live for every client.\n"
+    "No: it stays on the branch.\n"
+    "Merge PR 3 into main?"
+)
+
+
+def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
+    """Steps 1 to 6 of 'Check it end to end': three orders (moving, paused, closed) and a decisions file
+    with three ASK JUAN entries for order 2, one without a No: line. Remote Control is off throughout."""
+    day(tmp_path, E2E_DAY)
+    (tmp_path / "pilot.session").write_text(PILOT + "\n")
+    (tmp_path / "decisions.md").write_text(E2E_DECISIONS)
+    off_transcript = off(tmp_path)
+
+    # 1. The entry without No: is refused; the other two are accepted.
+    add(tmp_path, "decision", "decisions.md#1", "Deploy release 12 to production?", item=2)
+    assert refuse(tmp_path, "decisions.md#3", "Pause", "the", "deploy?", item=2) == (
+        "outbox: the entry at decisions.md#3 lacks No:\n"
+    )
+    add(tmp_path, "decision", "decisions.md#2", "Keep the old backups?", item=2)
+    assert the_list(tmp_path) == DEPLOY_A + "\n\n" + DEPLOY_B
+
+    # 2. A typed reply without the list is blocked with both whole blocks; with the list it passes.
+    assert ok(prompt(tmp_path, "how's it going"))
+    reason = blocked(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait."))
+    assert reason == STOP_REASON + DEPLOY_A + "\n\n" + DEPLOY_B
+    listed = the_list(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait.\n\n" + listed))
+
+    # 3. A question for order 1 joins the list, first.
+    add(tmp_path, "decision", "decisions.md#4", "Merge PR 3 into main?", item=1)
+    assert the_list(tmp_path) == LOGIN + "\n\n" + DEPLOY_A + "\n\n" + DEPLOY_B
+
+    # 4. Closing 2.a keeps its answer, and the same question is refused with it.
+    assert outbox(tmp_path, "close", "2.a", "--answer", "yes").returncode == 0
+    assert the_list(tmp_path) == LOGIN + "\n\n" + DEPLOY_B
+    result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "decisions.md#1", "Deploy", "it?")
+    assert (result.returncode, result.stderr) == (1, "already answered: yes\n")
+
+    # 5. An untyped turn with nothing new shows nothing; after a result, the last batch is the list.
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=the_list(tmp_path)))
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    for final, index in [(False, 0), (False, 1), (True, 2)]:
+        assert shown_as(display(tmp_path, final=final, index=index)) == ""
+    (tmp_path / "results.md").write_text("1. **Told Juan when the login page is up.**\n   It went up at 14:02.\n")
+    add(tmp_path, "result", "results.md#1", "The login page is up", item=1)
+    assert shown_as(display(tmp_path, final=False, index=0)) == ""
+    assert shown_as(display(tmp_path, final=True, index=1)) == (
+        "🔳 1 Login page: The login page is up\n**Told Juan when the login page is up.**\n   It went up at 14:02.\n\n"
+        + LOGIN + "\n\n" + DEPLOY_B
+    )
+
+    # 6. rundown has three lines, and the watcher reports no lost item.
+    sessions(tmp_path, pilot_login_page="busy")
+    result = outbox(tmp_path, "rundown")
+    assert (result.returncode, result.stdout) == (
+        0, "🔳 1 Login page: waiting on you\n🔳 2 Deploy: paused\n✅ 3 Old table: closed\n"
+    )
+    spec = importlib.util.spec_from_file_location("watcher", OUTBOX.parent / "watcher.py")
+    watcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watcher)
+    snapshot = json.loads((tmp_path / "watcher-state.json").read_text())["sessions"]
+    news, saved = watcher.items(str(tmp_path), None, snapshot, datetime(2026, 12, 10, 15, 0))
+    for _ in range(2):
+        news, saved = watcher.items(str(tmp_path), saved, snapshot, datetime(2026, 12, 10, 15, 0))
+        assert news == []
+    assert saved == {"lost": {}, "closed_open": []}

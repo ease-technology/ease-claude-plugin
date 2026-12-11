@@ -9,7 +9,7 @@ GUARD_HOOK = (
 )
 OUTBOX_HOOKS = [
     f'command: python3 "${{CLAUDE_PLUGIN_ROOT}}/pilot/outbox.py" --dir ~/ease/.ease-context/pilot {check}'
-    for check in ("push-check", "stop-check")
+    for check in ("push-check", "push-result", "prompt-check", "display-check", "stop-check")
 ]
 
 
@@ -73,15 +73,48 @@ def test_autopilot_skill_names_its_rules():
         "$CLAUDE_CODE_SESSION_ID",
         "(session <id>, <id>)",
         "**taken over by Juan.**",
+        "An ASK JUAN entry is its `<n>. **ASK JUAN: <the exact action>.**` line, then one line each for `What:`",
+        "`Found:` or `Built:` (what you found, or what you built), `Yes:` (what a yes does) and `No:` (what a no does)",
+        "the `Run:` line with the exact command or click when there is one, and the question last",
     ):
         assert term in decisions, term
+    example = decisions[decisions.index("2. **ASK JUAN: <the exact action>.**") :].splitlines()[:7]
+    assert [line.split(":")[0].strip() for line in example[1:6]] == ["What", "Found", "Yes", "No", "Run"]
+    assert example[6] == "   <The question>?"
+
+
+def hook_events(lines):
+    """The hooks block of a frontmatter, as {event: the lines under it}."""
+    events, event = {}, None
+    for line in lines[lines.index("hooks:") + 1 :]:
+        if not line.startswith(" "):
+            break
+        if re.fullmatch(r"  \w+:", line):
+            event = line.strip().rstrip(":")
+            events[event] = []
+        else:
+            events[event].append(line)
+    return {event: "\n".join(body) for event, body in events.items()}
+
+
+def test_pilot_skill_registers_the_five_outbox_hooks():
+    events = hook_events(frontmatter(SKILLS / "pilot" / "SKILL.md"))
+    assert list(events) == ["PreToolUse", "PostToolUse", "UserPromptSubmit", "MessageDisplay", "Stop"]
+    command = 'command: python3 "${CLAUDE_PLUGIN_ROOT}/pilot/outbox.py" --dir ~/ease/.ease-context/pilot'
+    on_push = '    - matcher: "PushNotification"\n      hooks:\n        - type: command\n          {command} {check}'
+    on_every = "    - hooks:\n        - type: command\n          {command} {check}"
+    assert on_push.format(command=command, check="push-check") in events["PreToolUse"]
+    assert events["PostToolUse"] == on_push.format(command=command, check="push-result")
+    assert events["UserPromptSubmit"] == on_every.format(command=command, check="prompt-check")
+    assert events["MessageDisplay"] == on_every.format(command=command, check="display-check")
+    assert events["Stop"] == on_every.format(command=command, check="stop-check")
 
 
 def test_pilot_skill_names_its_rules():
     path = SKILLS / "pilot" / "SKILL.md"
     assert field(frontmatter(path), "disable-model-invocation") == "true"
     hooks = "\n".join(frontmatter(path))
-    for line in (GUARD_HOOK, *OUTBOX_HOOKS, '- matcher: "PushNotification"', "\n  Stop:\n"):
+    for line in (GUARD_HOOK, *OUTBOX_HOOKS, "\n  Stop:\n"):
         assert line in hooks, line
     text = path.read_text()
     for term in (
@@ -109,19 +142,36 @@ def test_pilot_skill_names_its_rules():
         "Never add from a file whose title names no driven session.",
         "add each ASK JUAN entry that has no matching `answered: ASK JUAN <n>` entry",
         "`outbox.py drop --file <its decisions file>`",
-        "`outbox.py list` maps each number to its item",
-        "`outbox.py close 1 2`. Questions held behind his message go out by step 12",
+        "`outbox.py list` maps each number and letter to its open question",
+        'Then close each answered question with his answer in his words, as in `outbox.py close <n> --answer "<his words>"`',
+        "`add` refuses that question again with `already answered: <his words>`",
+        "`close <n>` alone is refused, naming the letters, when the item has several open questions.",
         "Tell me when <X> is done",
         "outbox.py add --kind result",
-        "Every push is exactly the composed push",
-        "It is sent once, at the end of the wake.",
+        "Every reply, on a turn Juan typed or not, ends with exactly the output of `outbox.py compose` when the list is not empty",
+        "A new question joins the list and is never asked alone",
+        "there is no one-message-at-a-time rule",
+        "while Remote Control is on, a result stays in the list until a push that held it was sent",
+        "whether they are true, clear and enough to decide is the job of whoever writes the entry",
+        "`🔳 <n>` for an open order",
+        "`✅ <n>` for a closed one",
+        "`🔳 8.a` and `🔳 8.b`; a letter stays until its question closes, and a lone question shows none",
+        "Never start a line with digits and a dot",
+        "On a turn Juan did not type, `display-check` hides everything you write",
+        "fires one push at the end of the wake",
+        "12. End your reply with exactly the output of `outbox.py compose` when it prints anything.",
         'run `outbox.py remote-control ~/.claude-ease "$CLAUDE_CODE_SESSION_ID"`',
-        "On `off`, send no PushNotification and end your reply with exactly the output of `outbox.py compose`",
-        "While Remote Control is off, the push goes in chat instead",
+        "On `on`, send one PushNotification whose message is the push text",
+        "On `off`, send no PushNotification: the list at the end of the reply is all.",
+        "on an unpushed-item news line from the watcher, which means the last push was not sent: push again",
         "refuses every PushNotification while Remote Control is off",
+        "records the push as sent only when the tool answered that it sent it",
+        "`add` copies the entry's `What:`, `Found:` or `Built:`, `Yes:` and `No:` lines, its `Run:` line and its question",
+        "send it back to its worker with [Sending a message](#sending-a-message), naming what `add` said is missing",
+        "A question the pilot asks itself is an ASK JUAN entry in its own `decisions.md`",
         "Closed items, finished work Juan did not ask about, worker starts and restarts and quiet wakes send no push.",
         "These three lines are chat only, never a push.",
-        "Both hooks allow everything outside the pilot session",
+        "All five hooks allow everything outside the pilot session",
         "not even \"nothing new\"",
         "never say what you are about to do",
         "Show sessions",
@@ -171,12 +221,14 @@ def test_pilot_skill_names_its_rules():
         "A worker whose last message has no ending ended unfinished, and its restart counts toward the 3-restart limit.",
         "A handoff adds no outbox item and asks Juan nothing.",
         "Any other waiting, blocked or idle worker is stopped first with `claude stop <id>`, before its successor or restart starts",
-        "While `orders.md` has an uncommented order line, each next wakeup is set to 10 minutes (600 seconds); when it has none, to 1 hour (3600 seconds).",
+        "each next wakeup is set to 1 hour (3600 seconds)",
         "The tick still starts the watcher only when none is running, then wakes.",
         "Every tick checks every open order's worker by the watcher's rule, even when the inbox is empty.",
         "A worker that is idle with nothing pending gets its successor by step 6 or its restart by step 7",
-        "whose transcript has had no new line for 15 minutes or more (its file modification time), is stuck",
-        "logged as stuck in `decisions.md`",
+        "`session <name> (<id>) is stuck: idle on a pending wait for 15 minutes`",
+        "On that wake, stop it with `claude stop` while its id is in the pause file below",
+        "log it as stuck in `decisions.md`",
+        "`outbox item <ref> is still unpushed after 10 minutes`",
         "A busy worker is never touched and never counts as stuck.",
         "The time since the last decisions entry is read but never acted on.",
         "import watcher; print(\"pending\" if watcher.pending(sys.argv[2], sys.argv[3]) else \"nothing pending\")' \"<skill base dir>/../../pilot\" <config_dir> <sessionId>",
@@ -251,7 +303,10 @@ def test_pilot_skill_runs_juans_day():
         "Without a new list, the carried items are the list.",
         "Numbers stay the same all day.",
         "**moving:**",
-        "**waiting on Juan:** it has one open question in the outbox",
+        "**waiting on Juan:** it has an open question in the outbox. An item can have several",
+        "**paused:** one of its orders is a `# paused <YYYY-MM-DD HH:MM>: <line>` line",
+        "Paused is read from that line",
+        '`outbox.py close <n> --answer "carried"`',
         "**waiting on a time:**",
         "An item in none of these is lost.",
         "joins the end of the list as the next number, in Juan's words",
@@ -266,15 +321,21 @@ def test_pilot_skill_runs_juans_day():
     ):
         assert term in day, term
     for term in (
-        "Every line you send him, a question, a result or a status line, is `<n>. <name>: …`",
-        "It never uses a bare letter, a session name or a file name",
-        "One message goes out at a time",
-        "run `outbox.py later`",
-        "one line per item, in his order",
-        "12. When `outbox.py compose` prints a message",
+        "never uses a bare letter, a session name or a file name",
+        '**"rundown"** and **"How\'s it going?"** are answered with exactly the output of `outbox.py rundown`',
+        "`1 yes, 8.a no`",
     ):
         assert term in text, term
-    assert "Closing the day." not in text
+    for term in ("Closing the day.", "One message goes out at a time", "outbox.py later", '**"Later"**', "<n>. <name>: …"):
+        assert term not in text, term
+
+
+def test_pilot_skill_backstop_is_hourly_and_has_no_one_message_rule():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    waking = text[text.index("## Waking") : text.index("## Each wake")]
+    assert "The backstop is a self-paced `/loop` with no interval, a safety net for the watcher: each next wakeup is set to 1 hour (3600 seconds)." in waking
+    for term in ("(600 seconds)", "10 minutes (", "One message goes out at a time", "one message at a time", "new items wait"):
+        assert term not in text, term
 
 
 
@@ -317,7 +378,7 @@ def test_pilot_skill_keeps_timers():
         "When its worker's ending is `Order: done` or `Order: waiting on Juan`, the order is closed",
         "log in `decisions.md` that the run ended and how many ASK JUAN entries it wrote",
         "A run with no entries adds no outbox item and sends no push.",
-        "Once added, they stay open in every composed push until answered.",
+        "Once added, they stay in the list, and in every push, until answered.",
         "When the entry at the item's ref has no `Run:` command, a yes or a no is only logged in `decisions.md`"
         " and the item closed: nothing goes into `approvals.json`, and no session is told or woken.",
         "it also writes a `once` timer in that order's workspace",
