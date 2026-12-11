@@ -427,6 +427,49 @@ def test_say_skill_names_its_rules():
         assert term in text, term
 
 
+def test_talk_skill_names_its_rules():
+    path = SKILLS / "talk" / "SKILL.md"
+    assert field(frontmatter(path), "disable-model-invocation") == "true"
+    assert field(frontmatter(path), "argument-hint")
+    text = path.read_text()
+    for term in (
+        "his order and numbering",
+        "never a paraphrase",
+        "no dates, days or schedule",
+        "live in production",
+        "merged but not deployed",
+        "on a pushed branch",
+        "only local",
+        "not built",
+        "not checked",
+        "no entry is a one-line summary",
+        "one paragraph per task",
+        "new ticket",
+        "only the ones sent back are rewritten",
+        "350,000",
+        "CLAUDE_CODE_SESSION_ID",
+        "one `/ease:ticket` run per draft",
+        "no split, merge or added ticket",
+        "no build",
+        "print no prompt",
+        "Continue from <absolute path of a talk file>",
+        "ASK JUAN",
+        "job, outcome, research, routes",
+        "no pick of a named method",
+        '"evidence" or "belief"',
+        "word for word",
+        "not read",
+        "who to ask",
+        "go on or pause",
+        "at least three routes",
+        "We believe that",
+        "value, usability, feasibility or viability",
+        "shows no routes",
+        "same pass as the code review",
+    ):
+        assert term in text, term
+
+
 def test_load_context_skill_names_its_rules():
     text = (SKILLS / "load-context" / "SKILL.md").read_text()
     for term in (
