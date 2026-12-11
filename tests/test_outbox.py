@@ -814,9 +814,9 @@ def turn(folder):
 def test_prompt_check_records_whether_juan_typed_the_turn_and_never_blocks(tmp_path):
     (tmp_path / "pilot.session").write_text(PILOT)
     assert ok(prompt(tmp_path, "8.a yes"))
-    assert turn(tmp_path) == {"typed": True, "displayed": False}
+    assert turn(tmp_path) == {"typed": True, "displayed": ""}
     assert ok(prompt(tmp_path, TASK_PROMPT))
-    assert turn(tmp_path) == {"typed": False, "displayed": False}
+    assert turn(tmp_path) == {"typed": False, "displayed": ""}
 
 
 def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
@@ -839,10 +839,27 @@ def test_an_untyped_turn_shows_the_list_once_in_place_of_the_final_batch(tmp_pat
     # the reply repeated after a stop-check block does not show it again
     assert shown_as(display(tmp_path, final=False, index=0)) == ""
     assert shown_as(display(tmp_path, final=True, index=1)) == ""
-    assert turn(tmp_path) == {"typed": False, "displayed": True}
+    assert turn(tmp_path) == {"typed": False, "displayed": listed}
     assert ok(stop(tmp_path, last_assistant_message=listed))
     assert ok(prompt(tmp_path, TASK_PROMPT))
     assert shown_as(display(tmp_path, final=True)) == ""
+
+
+def test_a_question_added_after_an_earlier_message_of_the_turn_is_shown_in_the_next_final_batch(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
+    first = the_list(tmp_path)
+    assert shown_as(display(tmp_path, final=True, delta="Asked about the table.")) == first
+    add(tmp_path, "decision", "d.md#3", "Rename the login page?", item=3)
+    second = the_list(tmp_path)
+    assert second != first and "🔳 3.b " in second
+    assert shown_as(display(tmp_path, final=False, index=0)) == ""
+    assert shown_as(display(tmp_path, final=True, index=1, delta="Asked about the name.")) == second
+    assert shown_as(display(tmp_path, final=True, delta=second)) == ""
+    assert ok(stop(tmp_path, last_assistant_message="Two questions.\n\n" + second))
+    assert all(item["shown"] for item in items(tmp_path).values() if item["state"] == "open")
 
 
 def test_a_typed_turn_gets_no_replacement(tmp_path):
@@ -1019,7 +1036,7 @@ def test_hooks_allow_everything_when_they_cannot_read_their_state(tmp_path):
     day(tmp_path)
     assert ok(display(tmp_path))
     (tmp_path / "outbox.json").write_text("{not json")
-    (tmp_path / "turn.json").write_text(json.dumps({"typed": False, "displayed": False}))
+    (tmp_path / "turn.json").write_text(json.dumps({"typed": False, "displayed": ""}))
     assert all(ok(result) for result in every_hook(tmp_path))
     (tmp_path / "turn.json").unlink()
     (tmp_path / "turn.json").mkdir()

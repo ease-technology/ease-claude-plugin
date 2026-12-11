@@ -76,10 +76,12 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     or a later passing reply shows it with Remote Control off.
   - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
     starts with `<task-notification>`, the turn a background task's exit starts, and displayed, the
-    mark that the turn already showed the list, starts false. It never blocks.
+    list this turn last showed, starts empty. It never blocks.
   - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
-    with nothing, except one: the first final batch of the turn that comes while an open item has
-    shown false is replaced by exactly the output of compose, and the turn is marked displayed.
+    with nothing, except a final batch that comes while an open item has shown false and compose
+    differs from displayed: that batch is replaced by exactly the output of compose, which is stored
+    as displayed. final ends each message, not the turn, so a list that grew since an earlier
+    message is shown again, and a reply repeated after a stop-check block does not show it twice.
   - push-check refuses (exit 2) every push while Remote Control is off, every push while no open
     item has pushed false, and any push that is not exactly the push text, which it then names. It
     records nothing.
@@ -348,7 +350,7 @@ def stop_check(folder, hook):
 
 def prompt_check(folder, hook):
     typed = not str(hook.get("prompt") or "").startswith("<task-notification>")
-    write(folder, "turn.json", {"typed": typed, "displayed": False})
+    write(folder, "turn.json", {"typed": typed, "displayed": ""})
     return 0
 
 
@@ -360,9 +362,11 @@ def display_check(folder, hook):
     state = load(folder)
     content = ""
     unshown = any(item["state"] == "open" and not item.get("shown") for item in state["items"])
-    if hook.get("final") and not turn.get("displayed") and unshown:
-        content = compose(state, orders(folder))
-        write(folder, "turn.json", {**turn, "displayed": True})
+    if hook.get("final") and unshown:
+        text = compose(state, orders(folder))
+        if text != turn.get("displayed"):
+            content = text
+            write(folder, "turn.json", {**turn, "displayed": text})
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "MessageDisplay", "displayContent": content}}))
     return 0
 
