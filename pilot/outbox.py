@@ -68,12 +68,18 @@ a missing or unreadable snapshot means no session is moving.
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
-  - stop-check passes when the list is empty. Otherwise it blocks the stop, with the whole list in
-    its reason, until last_assistant_message, with trailing whitespace stripped, ends with exactly
-    the output of compose. Nothing else in the reply is checked. When it passes, every open item
-    is marked shown and every open result is closed, except a result with pushed false while Remote
-    Control is on: that one stays open, so it is in every message until a push that held it was sent
-    or a later passing reply shows it with Remote Control off.
+  - stop-check passes when the list is empty. Otherwise the first of these four rules that holds
+    decides, where the reply is last_assistant_message with trailing whitespace stripped:
+      1. stop_hook_active is true: it passes and reads and changes nothing, so a stop it blocked
+         is never blocked a second time.
+      2. The reply ends with exactly the output of compose: it passes, and every open item is marked
+         shown and every open result is closed, except a result with pushed false while Remote
+         Control is on: that one stays open, so it is in every message until a push that held it
+         was sent or a later passing reply shows it with Remote Control off.
+      3. The turn is typed, no open item has shown false, and the reply holds the marker and name
+         of an open item, as its line in the list starts: it passes and changes no state. typed is
+         read from <dir>/turn.json; a missing or unreadable file counts as untyped.
+      4. Anything else: it blocks the stop, with the whole list in its reason.
   - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
     starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
@@ -333,20 +339,33 @@ def remote_control_on(path):
 
 
 def stop_check(folder, hook):
+    if hook.get("stop_hook_active"):
+        return 0
     state = load(folder)
-    text = compose(state, orders(folder))
+    orders_text = orders(folder)
+    text = compose(state, orders_text)
     if not text:
         return 0
-    if not (hook.get("last_assistant_message") or "").rstrip().endswith(text):
-        print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
+    reply = (hook.get("last_assistant_message") or "").rstrip()
+    if reply.endswith(text):
+        remote = remote_control_on(hook.get("transcript_path"))
+        for item in state["items"]:
+            if item["state"] == "open":
+                item["shown"] = True
+                if item["kind"] != "decision" and (item.get("pushed") or not remote):
+                    item["state"] = "closed"
+        save(folder, state)
         return 0
-    remote = remote_control_on(hook.get("transcript_path"))
-    for item in state["items"]:
-        if item["state"] == "open":
-            item["shown"] = True
-            if item["kind"] != "decision" and (item.get("pushed") or not remote):
-                item["state"] = "closed"
-    save(folder, state)
+    try:
+        with open(os.path.join(folder, "turn.json")) as file:
+            typed = json.load(file)["typed"] is True
+    except (OSError, ValueError, TypeError, KeyError):
+        typed = False
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    if typed and all(item.get("shown") for item in items) and any(head(item, by_name) in reply for item in items):
+        return 0
+    print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
     return 0
 
 

@@ -738,7 +738,7 @@ def test_stop_is_blocked_with_the_whole_list_until_the_reply_ends_with_it(tmp_pa
     before = (tmp_path / "outbox.json").read_bytes()
     for reply, active in [
         (None, False),
-        ("Done.", True),
+        ("Done.", False),
         (listed + "\n\nThat is all.", False),
         (listed.replace("Login PR is ready", "Login PR is  ready"), False),
         (listed.removesuffix("Merge PR 3 into main?"), False),
@@ -804,6 +804,72 @@ def test_a_held_result_closes_when_a_later_reply_shows_it_with_remote_control_of
     assert the_list(tmp_path) == listed
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
     assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+def test_a_stop_that_was_already_blocked_passes_and_changes_nothing(tmp_path):
+    pilot_outbox(tmp_path)
+    before = (tmp_path / "outbox.json").read_bytes()
+    for text in ("repeat them shorter", TASK_PROMPT):
+        assert ok(prompt(tmp_path, text))
+        assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message="Done."))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def all_shown(folder):
+    """A pilot folder whose four open items, a result and three questions, were all shown: Remote
+    Control is on, so the result stays open. Returns the bytes of outbox.json."""
+    pilot_outbox(folder)
+    add(folder, "decision", "d.md#2", "Drop the old table?", item=3)
+    add(folder, "decision", "d.md#3", "Rename the old table?", item=3)
+    assert ok(stop(folder, last_assistant_message=the_list(folder)))
+    assert all(item["state"] == "open" and item["shown"] for item in items(folder).values())
+    return (folder / "outbox.json").read_bytes()
+
+
+@pytest.mark.parametrize("reply", [
+    "Shorter:\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?\n"
+    "🔳 3.a Old table: Drop the old table?\n🔳 3.b Old table: Rename the old table?",
+    "On 🔳 1 Login page: the tests pass.",
+    "🔳 3.a Old table is the one that loses data. Want more detail?",
+])
+def test_a_typed_turn_passes_with_the_head_of_an_open_item_when_all_were_shown(tmp_path, reply):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "repeat them shorter"))
+    assert ok(stop(tmp_path, last_assistant_message=reply))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_typed_turn_whose_reply_names_no_open_item_is_blocked(tmp_path):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    result = stop(tmp_path, last_assistant_message="The questions are above.")
+    assert blocked(result) == STOP_REASON + the_list(tmp_path)
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_typed_turn_with_an_item_not_yet_shown_needs_the_whole_list(tmp_path):
+    all_shown(tmp_path)
+    add(tmp_path, "decision", "d.md#4", "Keep the backup?", item=4)
+    assert ok(prompt(tmp_path, "tell me about the login page"))
+    listed = the_list(tmp_path)
+    assert blocked(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.")) == STOP_REASON + listed
+    assert items(tmp_path)["d.md#4"]["shown"] is False
+    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.\n\n" + listed))
+    assert items(tmp_path)["d.md#4"]["shown"] is True
+
+
+def test_an_untyped_turn_is_blocked_even_when_the_reply_names_an_open_item(tmp_path):
+    before = all_shown(tmp_path)
+    reason = STOP_REASON + the_list(tmp_path)
+    reply = "On 🔳 1 Login page: the tests pass."
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    (tmp_path / "turn.json").unlink()
+    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    for text in ("{not json", "[]", "{}"):
+        (tmp_path / "turn.json").write_text(text)
+        assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    assert (tmp_path / "outbox.json").read_bytes() == before
 
 
 # prompt-check and display-check
