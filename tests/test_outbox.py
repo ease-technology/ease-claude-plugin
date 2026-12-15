@@ -815,6 +815,16 @@ def test_a_stop_that_was_already_blocked_passes_and_changes_nothing(tmp_path):
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
+def test_a_reply_corrected_after_a_block_marks_its_items_shown(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    assert blocked(stop(tmp_path, last_assistant_message="Done.")) == STOP_REASON + the_list(tmp_path)
+    assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message=the_list(tmp_path)))
+    assert all(item["shown"] for item in items(tmp_path).values())
+    assert ok(prompt(tmp_path, "and the login page?"))
+    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass."))
+
+
 def all_shown(folder):
     """A pilot folder whose four open items, a result and three questions, were all shown: Remote
     Control is on, so the result stays open. Returns the bytes of outbox.json."""

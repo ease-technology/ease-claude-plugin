@@ -70,12 +70,12 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
   - stop-check passes when the list is empty. Otherwise the first of these four rules that holds
     decides, where the reply is last_assistant_message with trailing whitespace stripped:
-      1. stop_hook_active is true: it passes and reads and changes nothing, so a stop it blocked
-         is never blocked a second time.
-      2. The reply ends with exactly the output of compose: it passes, and every open item is marked
+      1. The reply ends with exactly the output of compose: it passes, and every open item is marked
          shown and every open result is closed, except a result with pushed false while Remote
          Control is on: that one stays open, so it is in every message until a push that held it
          was sent or a later passing reply shows it with Remote Control off.
+      2. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
+         blocked a second time.
       3. The turn is typed, no open item has shown false, and the reply holds the marker and name
          of an open item, as its line in the list starts: it passes and changes no state. typed is
          read from <dir>/turn.json; a missing or unreadable file counts as untyped.
@@ -339,8 +339,6 @@ def remote_control_on(path):
 
 
 def stop_check(folder, hook):
-    if hook.get("stop_hook_active"):
-        return 0
     state = load(folder)
     orders_text = orders(folder)
     text = compose(state, orders_text)
@@ -355,6 +353,8 @@ def stop_check(folder, hook):
                 if item["kind"] != "decision" and (item.get("pushed") or not remote):
                     item["state"] = "closed"
         save(folder, state)
+        return 0
+    if hook.get("stop_hook_active"):
         return 0
     try:
         with open(os.path.join(folder, "turn.json")) as file:
