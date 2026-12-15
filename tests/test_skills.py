@@ -137,6 +137,7 @@ def test_pilot_skill_names_its_rules():
         "2. Re-read `~/ease/.ease-context/pilot/instructions.md` and follow it. Every wake re-reads it",
         "If it exists without `instructions.md`, copy `<skill base dir>/../../pilot/instructions.md` into it.",
         "exactly the output of `outbox.py compose`",
+        "The whole entry is never in it: it comes only when Juan asks.",
         "outbox.py add --kind decision --item <n> --ref <file>#<n>",
         "run `outbox.py drop <file>#<n>` for each `answered: ASK JUAN <n>` entry",
         "Never add from a file whose title names no driven session.",

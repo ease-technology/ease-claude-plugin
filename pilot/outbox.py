@@ -28,7 +28,9 @@ A letter is stored on the item and never changes. A lone question has none.
                                            one of the four lines. A ref that was closed with an answer
                                            is refused with `already answered: <answer>`; any other ref
                                            already in the outbox changes nothing
-  compose                                  the list: every open item, whole, or nothing
+  compose                                  the list: the short line of every open item, or nothing
+  show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
+                                           and its open questions; <n>.<letter> is that question alone
   list                                     the open items, one line each, with kind, ref and state
   rundown                                  one line per order of the day, with its state
   close <n>|<n>.<letter>... [--answer "<words>"]
@@ -49,15 +51,17 @@ the number for a lettered question. When two headings share a name, the open one
 paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is not in
 orders.md has the marker `🔳` with no number. No line starts with digits and a dot.
 
-compose prints every open item, the results first and then the questions, each group in Juan's
-order and an order's questions by letter, as blocks with one blank line between them. It prints
-nothing only when no item is open, changes no state, and reads only outbox.json and orders.md.
-  - A result is its short line, `<marker> <name>: <text>`, then its stored entry word for word.
+compose prints one line per open item, `<marker> <name>: <text>`, the results first and then the
+questions, each group in Juan's order and an order's questions by letter. It prints nothing only
+when no item is open, changes no state, and reads only outbox.json and orders.md.
+
+show prints items whole, as blocks with one blank line between them, and changes no state.
+  - A result is its short line, then its stored entry word for word.
   - A question is the line `<marker> <name>`, then its What:, Found: or Built:, Yes: and No: lines,
     its Run: line when it has one, and the question last. A question saved with no stored parts is
     its short line alone.
 
-The push text is the line `<N> need you`, then the short line of every open item in the same order.
+The push text is the line `<N> need you`, then the output of compose.
 
 rundown prints one line per `## <n>. <name>` heading of orders.md, in file order, as
 `<marker> <name>: <state>`. The state is the first of these that holds: closed; paused; waiting on
@@ -269,16 +273,26 @@ def block(item, by_name):
 
 
 def compose(state, orders_text):
-    """The list: every open item whole, or "" when none is open."""
+    """The list: the short line of every open item, or "" when none is open."""
     by_name = numbers(orders_text)
-    return "\n\n".join(block(item, by_name) for item in open_items(state, by_name))
+    return "\n".join(line(item, by_name) for item in open_items(state, by_name))
+
+
+def show(state, orders_text, number, letter):
+    """The newest result and the open questions of order <number> whole, or only the question with
+    this letter. "" when there is none."""
+    by_name = numbers(orders_text)
+    mine = [item for item in state["items"] if by_name.get(item.get("item"), (None,))[0] == number]
+    results = [item for item in mine if item["kind"] != "decision"][-1:]
+    asked = [item for item in open_items({"items": mine}, by_name) if item["kind"] == "decision"]
+    chosen = [item for item in asked if item.get("letter") == letter] if letter else results + asked
+    return "\n\n".join(block(item, by_name) for item in chosen)
 
 
 def push_text(state, orders_text):
-    """The push: `<N> need you`, then the short line of every open item."""
-    by_name = numbers(orders_text)
-    items = open_items(state, by_name)
-    return "\n".join([f"{len(items)} need you"] + [line(item, by_name) for item in items])
+    """The push: `<N> need you`, then the list."""
+    text = compose(state, orders_text)
+    return f"{len(text.splitlines())} need you\n{text}"
 
 
 def rundown(folder, state, orders_text):
@@ -468,6 +482,7 @@ def main():
     add_parser.add_argument("--ref", required=True)
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
+    commands.add_parser("show").add_argument("target", type=target)
     commands.add_parser("list")
     commands.add_parser("rundown")
     close_parser = commands.add_parser("close")
@@ -554,6 +569,14 @@ def main():
         text = compose(state, orders_text)
         if text:
             print(text)
+        return 0
+    elif options.command == "show":
+        text = show(state, orders_text, *options.target)
+        if not text:
+            number, letter = options.target
+            print(f"outbox: nothing to show for {number}{'.' + letter if letter else ''}", file=sys.stderr)
+            return 1
+        print(text)
         return 0
     elif options.command == "rundown":
         text = rundown(options.dir, state, orders_text)
