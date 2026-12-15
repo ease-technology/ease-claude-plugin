@@ -282,15 +282,15 @@ def test_a_plain_question_is_added(tmp_path, text):
     add(tmp_path, "decision", "d.md#1", text)
 
 
-def test_compose_prints_the_stored_parts_after_the_decisions_file_is_deleted(tmp_path):
+def test_show_prints_the_stored_parts_after_the_decisions_file_is_deleted(tmp_path):
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?")
     before = (tmp_path / "outbox.json").read_bytes()
     (tmp_path / "d.md").unlink()
-    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page\n" + BLOCK
+    assert outbox(tmp_path, "show", "1").stdout == "🔳 1 Login page\n" + BLOCK
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_compose_prints_a_built_line_no_run_line_and_a_long_question_as_stored(tmp_path):
+def test_show_prints_a_built_line_no_run_line_and_a_long_question_as_stored(tmp_path):
     day(tmp_path)
     (tmp_path / "d.md").write_text(
         "1. ASK JUAN: deploy the login page.\n"
@@ -299,7 +299,7 @@ def test_compose_prints_a_built_line_no_run_line_and_a_long_question_as_stored(t
         "Deploy it today?\nThe release is on Friday.\n"
     )
     add(tmp_path, "decision", "d.md#1", "Deploy the login page today?", item=2)
-    assert outbox(tmp_path, "compose").stdout == (
+    assert outbox(tmp_path, "show", "2").stdout == (
         "🔳 2 Deploy\nWhat: the login page.\nBuilt: the page and its tests.\n"
         "Yes: clients see it today.\nNo: it waits for the next release.\n"
         "Deploy it today?\nThe release is on Friday.\n"
@@ -315,29 +315,27 @@ def mark_pushed(folder, ref):
     (folder / "outbox.json").write_text(json.dumps(state))
 
 
-def test_compose_prints_every_open_question_whole_in_his_order_whichever_is_new(tmp_path):
+def test_compose_prints_one_line_per_open_question_in_his_order_whichever_is_new(tmp_path):
     add(tmp_path, "decision", "d.md#1", "Drop the old table?", item=3)
     add(tmp_path, "decision", "d.md#2", "Merge PR 3?", item=1)
     add(tmp_path, "decision", "d.md#3", "Deploy it?", item=2)
-    three = "🔳 1 Login page\n" + BLOCK + "\n🔳 2 Deploy\n" + BLOCK + "\n🔳 3 Old table\n" + BLOCK
+    three = "🔳 1 Login page: Merge PR 3?\n🔳 2 Deploy: Deploy it?\n🔳 3 Old table: Drop the old table?\n"
     for ref in (None, "d.md#1", "d.md#2", "d.md#3"):
         mark_pushed(tmp_path, ref)
         assert outbox(tmp_path, "compose").stdout == three
     add(tmp_path, "decision", "d.md#4", "Keep the backup?", item=4)
-    blocks = outbox(tmp_path, "compose").stdout.split("\n\n")
-    assert [block.splitlines()[0] for block in blocks] == ["🔳 1 Login page", "🔳 2 Deploy", "🔳 3 Old table", "🔳 4 Backup"]
-    assert [block.splitlines()[-1] for block in blocks] == ["Merge PR 3 into main?"] * 4
+    assert outbox(tmp_path, "compose").stdout == three + "🔳 4 Backup: Keep the backup?\n"
 
 
 def test_a_question_added_while_another_is_unanswered_prints_with_it(tmp_path):
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
     mark_pushed(tmp_path, "d.md#1")
-    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page: Merge PR 3?\n"
     add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
-    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page\n" + BLOCK + "\n🔳 3 Old table\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page: Merge PR 3?\n🔳 3 Old table: Drop the old table?\n"
 
 
-def test_compose_prints_the_open_results_first_each_with_its_entry_word_for_word(tmp_path):
+def test_compose_prints_the_open_results_first_each_on_one_line(tmp_path):
     day(tmp_path)
     (tmp_path / "r.md").write_text("1. **Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n2. Next.\n")
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
@@ -345,22 +343,46 @@ def test_compose_prints_the_open_results_first_each_with_its_entry_word_for_word
     add(tmp_path, "result", "r.md#1", "Deploy finished", item=2)
     before = (tmp_path / "outbox.json").read_bytes()
     assert outbox(tmp_path, "compose").stdout == (
-        "🔳 2 Deploy: Deploy finished\n"
-        "**Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n"
-        "\n🔳 3 Old table: Login PR is ready\n"
-        "\n🔳 1 Login page\n" + BLOCK
+        "🔳 2 Deploy: Deploy finished\n🔳 3 Old table: Login PR is ready\n🔳 1 Login page: Merge PR 3?\n"
     )
     assert (tmp_path / "outbox.json").read_bytes() == before
     outbox(tmp_path, "drop", "r.md#1")
-    assert outbox(tmp_path, "compose").stdout == "🔳 3 Old table: Login PR is ready\n\n🔳 1 Login page\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 3 Old table: Login PR is ready\n🔳 1 Login page: Merge PR 3?\n"
+
+
+def test_show_prints_the_newest_result_and_the_open_questions_of_one_order_whole(tmp_path):
+    day(tmp_path)
+    result = "**Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n"
+    (tmp_path / "r.md").write_text("1. **Told Juan about staging.**\n2. " + result)
+    add(tmp_path, "result", "r.md#1", "Staging is up", item=2)
+    add(tmp_path, "result", "r.md#2", "Deploy finished", item=2)
+    add(tmp_path, "decision", "d.md#1", "Deploy it?", item=2)
+    add(tmp_path, "decision", "d.md#2", "Merge PR 3?", item=1)
+    whole = "🔳 2 Deploy: Deploy finished\n" + result + "\n🔳 2 Deploy\n" + BLOCK
+    assert outbox(tmp_path, "show", "2").stdout == whole
+    # a result leaves the list once shown, and Juan can still ask for it
+    outbox(tmp_path, "drop", "r.md#1", "r.md#2")
+    before = (tmp_path / "outbox.json").read_bytes()
+    assert outbox(tmp_path, "show", "2").stdout == whole
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_show_with_a_letter_prints_that_question_alone_and_nothing_to_show_is_an_error(tmp_path):
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    add(tmp_path, "decision", "d.md#2", "Deploy it?", item=1)
+    assert outbox(tmp_path, "show", "1.b").stdout == "🔳 1.b Login page\n" + BLOCK
+    outbox(tmp_path, "close", "1.b", "--answer", "yes")
+    for target in ("1.b", "2", "9"):
+        result = outbox(tmp_path, "show", target)
+        assert (result.returncode, result.stdout, result.stderr) == (1, "", f"outbox: nothing to show for {target}\n")
 
 
 def test_compose_takes_the_number_and_the_marker_from_the_day_as_it_is_now(tmp_path):
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=2)
     day(tmp_path, "# Day 2026-12-08\n## 1. Deploy (closed)\n## 2. Login page\n")
-    assert outbox(tmp_path, "compose").stdout == "✅ 1 Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "✅ 1 Deploy: Merge PR 3?\n"
     day(tmp_path, "# Day 2026-12-09\n## 1. Something else\n")
-    assert outbox(tmp_path, "compose").stdout == "🔳 Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 Deploy: Merge PR 3?\n"
 
 
 @pytest.mark.parametrize(
@@ -370,7 +392,7 @@ def test_compose_takes_the_number_and_the_marker_from_the_day_as_it_is_now(tmp_p
 def test_the_open_heading_is_used_when_two_headings_share_a_name(tmp_path, headings):
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=2)
     day(tmp_path, "# Day 2026-12-08\n" + headings)
-    assert outbox(tmp_path, "compose").stdout == "🔳 5 Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 5 Deploy: Merge PR 3?\n"
     assert outbox(tmp_path, "list").stdout == "🔳 5 Deploy: Merge PR 3? [decision] d.md#1 (open)\n"
     assert outbox(tmp_path, "close", "5", "--answer", "yes").returncode == 0
     assert items(tmp_path)["d.md#1"]["answer"] == "yes"
@@ -379,7 +401,7 @@ def test_the_open_heading_is_used_when_two_headings_share_a_name(tmp_path, headi
 def test_a_question_of_a_paused_order_says_paused(tmp_path):
     day(tmp_path, "# Day 2026-12-08\n## 1. Login page\n# paused [login-page] ease: build the login page\n")
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
-    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page, paused\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page, paused: Merge PR 3?\n"
     assert outbox(tmp_path, "list").stdout == "🔳 1 Login page, paused: Merge PR 3? [decision] d.md#1 (open)\n"
 
 
@@ -388,7 +410,7 @@ def test_compose_leaves_out_closed_items_and_prints_nothing_when_none_is_open(tm
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
     add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
     outbox(tmp_path, "drop", "d.md#1")
-    assert outbox(tmp_path, "compose").stdout == "🔳 3 Old table\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 3 Old table: Drop the old table?\n"
     outbox(tmp_path, "drop", "d.md#2")
     assert outbox(tmp_path, "compose").stdout == ""
 
@@ -400,10 +422,10 @@ def test_the_questions_of_one_order_print_with_their_letters_and_a_lone_one_with
     day(tmp_path, EIGHT)
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=8)
     add(tmp_path, "decision", "d.md#2", "Keep the backup?", item=7)
-    assert outbox(tmp_path, "compose").stdout == "🔳 7 Login page\n" + BLOCK + "\n🔳 8 Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 7 Login page: Keep the backup?\n🔳 8 Deploy: Merge PR 3?\n"
     add(tmp_path, "decision", "d.md#3", "Drop the old table?", item=8)
     assert outbox(tmp_path, "compose").stdout == (
-        "🔳 7 Login page\n" + BLOCK + "\n🔳 8.a Deploy\n" + BLOCK + "\n🔳 8.b Deploy\n" + BLOCK
+        "🔳 7 Login page: Keep the backup?\n🔳 8.a Deploy: Merge PR 3?\n🔳 8.b Deploy: Drop the old table?\n"
     )
     assert outbox(tmp_path, "list").stdout == (
         "🔳 7 Login page: Keep the backup? [decision] d.md#2 (open)\n"
@@ -411,7 +433,7 @@ def test_the_questions_of_one_order_print_with_their_letters_and_a_lone_one_with
         "🔳 8.b Deploy: Drop the old table? [decision] d.md#3 (open)\n"
     )
     assert outbox(tmp_path, "close", "8.a").returncode == 0
-    assert outbox(tmp_path, "compose").stdout == "🔳 7 Login page\n" + BLOCK + "\n🔳 8.b Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 7 Login page: Keep the backup?\n🔳 8.b Deploy: Drop the old table?\n"
     assert outbox(tmp_path, "list").stdout.splitlines()[1] == "🔳 8.b Deploy: Drop the old table? [decision] d.md#3 (open)"
 
 
@@ -480,15 +502,16 @@ def test_every_item_line_starts_with_a_marker_and_no_line_with_digits_and_a_dot(
         "4 need you\n✅ 5 Invoices: Invoices sent\n🔳 1.a Login page: Merge PR 3?\n"
         "🔳 1.b Login page: Deploy it?\n🔳 4 Backup, paused: Keep the backup?\n"
     )
-    blocks = outbox(tmp_path, "compose").stdout.split("\n\n")
+    composed = outbox(tmp_path, "compose").stdout
+    assert composed == pushed.split("\n", 1)[1]
     listed = outbox(tmp_path, "list").stdout
     rundown = outbox(tmp_path, "rundown").stdout
     heads = ["✅ 5 ", "🔳 1.a ", "🔳 1.b ", "🔳 4 "]
-    assert len(blocks) == len(listed.splitlines()) == 4
-    for start, block, line, short in zip(heads, blocks, listed.splitlines(), pushed.splitlines()[1:]):
-        assert block.startswith(start) and line.startswith(start) and short.startswith(start)
+    assert len(composed.splitlines()) == len(listed.splitlines()) == 4
+    for start, line, short in zip(heads, listed.splitlines(), composed.splitlines()):
+        assert line.startswith(start) and short.startswith(start)
     assert [line[:4] for line in rundown.splitlines()] == ["🔳 1 ", "🔳 2 ", "🔳 3 ", "🔳 4 ", "✅ 5 ", "🔳 6 ", "✅ 7 "]
-    for output in ("\n\n".join(blocks), listed, rundown, pushed):
+    for output in (composed, listed, rundown, pushed):
         assert not re.search(r"^\d+\. ", output, re.M)
 
 
@@ -505,7 +528,7 @@ def write_sent(folder):
 
 def test_list_prints_the_open_items_by_his_numbers(tmp_path):
     write_sent(tmp_path)
-    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page: Merge PR 3?\n\n🔳 3 Old table: Drop the old table?\n"
+    assert outbox(tmp_path, "compose").stdout == "🔳 1 Login page: Merge PR 3?\n🔳 3 Old table: Drop the old table?\n"
     assert outbox(tmp_path, "list").stdout == (
         "🔳 1 Login page: Merge PR 3? [decision] d2 (open)\n🔳 3 Old table: Drop the old table? [decision] d1 (open)\n"
     )
@@ -547,7 +570,7 @@ def test_close_stores_the_answer_and_the_question_is_never_asked_again(tmp_path)
     stored = items(tmp_path)
     assert (stored["d.md#1"]["state"], stored["d.md#1"]["answer"]) == ("closed", "yes, merge")
     assert stored["d.md#2"]["state"] == "open" and "answer" not in stored["d.md#2"]
-    assert outbox(tmp_path, "compose").stdout == "🔳 2.b Deploy\n" + BLOCK
+    assert outbox(tmp_path, "compose").stdout == "🔳 2.b Deploy: Drop the old table?\n"
     before = (tmp_path / "outbox.json").read_bytes()
     result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "d.md#1", "Merge", "PR", "3?")
     assert (result.returncode, result.stdout, result.stderr) == (1, "", "already answered: yes, merge\n")
@@ -734,14 +757,14 @@ def ok(result):
 def test_stop_is_blocked_with_the_whole_list_until_the_reply_ends_with_it(tmp_path):
     pilot_outbox(tmp_path)
     listed = the_list(tmp_path)
-    assert listed == "🔳 2 Deploy: Login PR is ready\n\n🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+    assert listed == "🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?"
     before = (tmp_path / "outbox.json").read_bytes()
     for reply, active in [
         (None, False),
-        ("Done.", True),
+        ("Done.", False),
         (listed + "\n\nThat is all.", False),
         (listed.replace("Login PR is ready", "Login PR is  ready"), False),
-        (listed.removesuffix("Merge PR 3 into main?"), False),
+        (listed.removesuffix("Merge PR 3?"), False),
     ]:
         for transcript_path in (ON, off(tmp_path)):
             result = stop(tmp_path, stop_hook_active=active, last_assistant_message=reply, transcript_path=transcript_path)
@@ -772,19 +795,16 @@ def test_an_empty_list_lets_the_stop_through(tmp_path):
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_a_new_result_is_first_word_for_word_and_gone_after_the_reply_that_shows_it(tmp_path):
+def test_a_new_result_is_first_on_one_line_and_gone_after_the_reply_that_shows_it(tmp_path):
     (tmp_path / "pilot.session").write_text(PILOT)
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
     (tmp_path / "r.md").write_text("1. **Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n")
     add(tmp_path, "result", "r.md#1", "Deploy finished", item=2)
     listed = the_list(tmp_path)
-    assert listed == (
-        "🔳 2 Deploy: Deploy finished\n**Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n\n"
-        "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
-    )
+    assert listed == "🔳 2 Deploy: Deploy finished\n🔳 1 Login page: Merge PR 3?"
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
     assert states(tmp_path) == {"d.md#1": "open", "r.md#1": "closed"}
-    assert the_list(tmp_path) == "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+    assert the_list(tmp_path) == "🔳 1 Login page: Merge PR 3?"
     assert items(tmp_path)["d.md#1"]["shown"] is True
 
 
@@ -804,6 +824,82 @@ def test_a_held_result_closes_when_a_later_reply_shows_it_with_remote_control_of
     assert the_list(tmp_path) == listed
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
     assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+def test_a_stop_that_was_already_blocked_passes_and_changes_nothing(tmp_path):
+    pilot_outbox(tmp_path)
+    before = (tmp_path / "outbox.json").read_bytes()
+    for text in ("repeat them shorter", TASK_PROMPT):
+        assert ok(prompt(tmp_path, text))
+        assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message="Done."))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_reply_corrected_after_a_block_marks_its_items_shown(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    assert blocked(stop(tmp_path, last_assistant_message="Done.")) == STOP_REASON + the_list(tmp_path)
+    assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message=the_list(tmp_path)))
+    assert all(item["shown"] for item in items(tmp_path).values())
+    assert ok(prompt(tmp_path, "and the login page?"))
+    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass."))
+
+
+def all_shown(folder):
+    """A pilot folder whose four open items, a result and three questions, were all shown: Remote
+    Control is on, so the result stays open. Returns the bytes of outbox.json."""
+    pilot_outbox(folder)
+    add(folder, "decision", "d.md#2", "Drop the old table?", item=3)
+    add(folder, "decision", "d.md#3", "Rename the old table?", item=3)
+    assert ok(stop(folder, last_assistant_message=the_list(folder)))
+    assert all(item["state"] == "open" and item["shown"] for item in items(folder).values())
+    return (folder / "outbox.json").read_bytes()
+
+
+@pytest.mark.parametrize("reply", [
+    "Shorter:\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?\n"
+    "🔳 3.a Old table: Drop the old table?\n🔳 3.b Old table: Rename the old table?",
+    "On 🔳 1 Login page: the tests pass.",
+    "🔳 3.a Old table is the one that loses data. Want more detail?",
+])
+def test_a_typed_turn_passes_with_the_head_of_an_open_item_when_all_were_shown(tmp_path, reply):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "repeat them shorter"))
+    assert ok(stop(tmp_path, last_assistant_message=reply))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_typed_turn_whose_reply_names_no_open_item_is_blocked(tmp_path):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    result = stop(tmp_path, last_assistant_message="The questions are above.")
+    assert blocked(result) == STOP_REASON + the_list(tmp_path)
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_a_typed_turn_with_an_item_not_yet_shown_needs_the_whole_list(tmp_path):
+    all_shown(tmp_path)
+    add(tmp_path, "decision", "d.md#4", "Keep the backup?", item=4)
+    assert ok(prompt(tmp_path, "tell me about the login page"))
+    listed = the_list(tmp_path)
+    assert blocked(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.")) == STOP_REASON + listed
+    assert items(tmp_path)["d.md#4"]["shown"] is False
+    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.\n\n" + listed))
+    assert items(tmp_path)["d.md#4"]["shown"] is True
+
+
+def test_an_untyped_turn_is_blocked_even_when_the_reply_names_an_open_item(tmp_path):
+    before = all_shown(tmp_path)
+    reason = STOP_REASON + the_list(tmp_path)
+    reply = "On 🔳 1 Login page: the tests pass."
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    (tmp_path / "turn.json").unlink()
+    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    for text in ("{not json", "[]", "{}"):
+        (tmp_path / "turn.json").write_text(text)
+        assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
+    assert (tmp_path / "outbox.json").read_bytes() == before
 
 
 # prompt-check and display-check
@@ -975,9 +1071,9 @@ def test_a_sent_push_marks_every_item_it_held_as_pushed(tmp_path):
     assert ok(push(tmp_path, both))
 
 
-def test_the_replay_of_juans_morning_ends_with_one_push_of_everything_and_five_whole_blocks(tmp_path):
+def test_the_replay_of_juans_morning_ends_with_one_push_of_everything_and_a_list_of_six_lines(tmp_path):
     """2026-12-10 from 11:45, Remote Control on: one push the tool refused, then five questions and
-    one result added. The push that goes out holds all six and the message holds five whole blocks."""
+    one result added. The push that goes out holds all six and so does the list, one line each."""
     day(tmp_path, "# Day 2026-12-10\n" + "".join(f"## {n}. Order {n}\n- [order-{n}] ease: do {n}\n" for n in range(1, 7)))
     (tmp_path / "pilot.session").write_text(PILOT)
     add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
@@ -994,8 +1090,7 @@ def test_the_replay_of_juans_morning_ends_with_one_push_of_everything_and_five_w
     assert ok(push(tmp_path, composed))
     assert ok(answer(tmp_path, composed, SENT))
     assert all(item["pushed"] for item in items(tmp_path).values())
-    blocks = the_list(tmp_path).split("\n\n")
-    assert blocks == ["🔳 6 Order 6: Backup finished"] + [f"🔳 {n} Order {n}\n" + BLOCK.removesuffix("\n") for n in range(1, 6)]
+    assert the_list(tmp_path) == composed.removeprefix("6 need you\n")
 
 
 def test_a_result_whose_push_was_refused_stays_in_every_message_and_push_until_one_is_sent(tmp_path):
@@ -1017,7 +1112,7 @@ def test_a_result_whose_push_was_refused_stays_in_every_message_and_push_until_o
     assert ok(push(tmp_path, retry))
     assert ok(answer(tmp_path, retry, SENT))
     assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
-    assert the_list(tmp_path) == "🔳 1 Login page\n" + BLOCK.removesuffix("\n")
+    assert the_list(tmp_path) == "🔳 1 Login page: Merge PR 3?"
 
 
 # every hook outside the pilot session and on an error
@@ -1104,31 +1199,9 @@ E2E_DECISIONS = (
     "   No: it stays on the branch.\n"
     "   Merge PR 3 into main?\n"
 )
-DEPLOY_A = (
-    "🔳 2.a Deploy, paused\n"
-    "What: the deploy of release 12.\n"
-    "Found: staging has run it for two days with no errors.\n"
-    "Yes: release 12 goes live for every client.\n"
-    "No: it stays on staging.\n"
-    "Run: `./deploy.sh prod`\n"
-    "Deploy release 12 to production?"
-)
-DEPLOY_B = (
-    "🔳 2.b Deploy, paused\n"
-    "What: the backups of the old table.\n"
-    "Built: a script that moves them to cold storage.\n"
-    "Yes: they move to cold storage.\n"
-    "No: they are deleted.\n"
-    "Keep the old backups?"
-)
-LOGIN = (
-    "🔳 1 Login page\n"
-    "What: PR 3, the new login page.\n"
-    "Found: all 40 tests pass.\n"
-    "Yes: it goes live for every client.\n"
-    "No: it stays on the branch.\n"
-    "Merge PR 3 into main?"
-)
+DEPLOY_A = "🔳 2.a Deploy, paused: Deploy release 12 to production?"
+DEPLOY_B = "🔳 2.b Deploy, paused: Keep the old backups?"
+LOGIN = "🔳 1 Login page: Merge PR 3 into main?"
 
 
 def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
@@ -1145,22 +1218,22 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
         "outbox: the entry at decisions.md#3 lacks No:\n"
     )
     add(tmp_path, "decision", "decisions.md#2", "Keep the old backups?", item=2)
-    assert the_list(tmp_path) == DEPLOY_A + "\n\n" + DEPLOY_B
+    assert the_list(tmp_path) == DEPLOY_A + "\n" + DEPLOY_B
 
-    # 2. A typed reply without the list is blocked with both whole blocks; with the list it passes.
+    # 2. A typed reply without the list is blocked with both questions; with the list it passes.
     assert ok(prompt(tmp_path, "how's it going"))
     reason = blocked(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait."))
-    assert reason == STOP_REASON + DEPLOY_A + "\n\n" + DEPLOY_B
+    assert reason == STOP_REASON + DEPLOY_A + "\n" + DEPLOY_B
     listed = the_list(tmp_path)
     assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait.\n\n" + listed))
 
     # 3. A question for order 1 joins the list, first.
     add(tmp_path, "decision", "decisions.md#4", "Merge PR 3 into main?", item=1)
-    assert the_list(tmp_path) == LOGIN + "\n\n" + DEPLOY_A + "\n\n" + DEPLOY_B
+    assert the_list(tmp_path) == LOGIN + "\n" + DEPLOY_A + "\n" + DEPLOY_B
 
     # 4. Closing 2.a keeps its answer, and the same question is refused with it.
     assert outbox(tmp_path, "close", "2.a", "--answer", "yes").returncode == 0
-    assert the_list(tmp_path) == LOGIN + "\n\n" + DEPLOY_B
+    assert the_list(tmp_path) == LOGIN + "\n" + DEPLOY_B
     result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "decisions.md#1", "Deploy", "it?")
     assert (result.returncode, result.stderr) == (1, "already answered: yes\n")
 
@@ -1173,8 +1246,7 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     add(tmp_path, "result", "results.md#1", "The login page is up", item=1)
     assert shown_as(display(tmp_path, final=False, index=0)) == ""
     assert shown_as(display(tmp_path, final=True, index=1)) == (
-        "🔳 1 Login page: The login page is up\n**Told Juan when the login page is up.**\n   It went up at 14:02.\n\n"
-        + LOGIN + "\n\n" + DEPLOY_B
+        "🔳 1 Login page: The login page is up\n" + LOGIN + "\n" + DEPLOY_B
     )
 
     # 6. rundown has three lines, and the watcher reports no lost item.

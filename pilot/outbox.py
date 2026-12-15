@@ -28,7 +28,9 @@ A letter is stored on the item and never changes. A lone question has none.
                                            one of the four lines. A ref that was closed with an answer
                                            is refused with `already answered: <answer>`; any other ref
                                            already in the outbox changes nothing
-  compose                                  the list: every open item, whole, or nothing
+  compose                                  the list: the short line of every open item, or nothing
+  show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
+                                           and its open questions; <n>.<letter> is that question alone
   list                                     the open items, one line each, with kind, ref and state
   rundown                                  one line per order of the day, with its state
   close <n>|<n>.<letter>... [--answer "<words>"]
@@ -49,15 +51,17 @@ the number for a lettered question. When two headings share a name, the open one
 paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is not in
 orders.md has the marker `🔳` with no number. No line starts with digits and a dot.
 
-compose prints every open item, the results first and then the questions, each group in Juan's
-order and an order's questions by letter, as blocks with one blank line between them. It prints
-nothing only when no item is open, changes no state, and reads only outbox.json and orders.md.
-  - A result is its short line, `<marker> <name>: <text>`, then its stored entry word for word.
+compose prints one line per open item, `<marker> <name>: <text>`, the results first and then the
+questions, each group in Juan's order and an order's questions by letter. It prints nothing only
+when no item is open, changes no state, and reads only outbox.json and orders.md.
+
+show prints items whole, as blocks with one blank line between them, and changes no state.
+  - A result is its short line, then its stored entry word for word.
   - A question is the line `<marker> <name>`, then its What:, Found: or Built:, Yes: and No: lines,
     its Run: line when it has one, and the question last. A question saved with no stored parts is
     its short line alone.
 
-The push text is the line `<N> need you`, then the short line of every open item in the same order.
+The push text is the line `<N> need you`, then the output of compose.
 
 rundown prints one line per `## <n>. <name>` heading of orders.md, in file order, as
 `<marker> <name>: <state>`. The state is the first of these that holds: closed; paused; waiting on
@@ -68,12 +72,18 @@ a missing or unreadable snapshot means no session is moving.
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
-  - stop-check passes when the list is empty. Otherwise it blocks the stop, with the whole list in
-    its reason, until last_assistant_message, with trailing whitespace stripped, ends with exactly
-    the output of compose. Nothing else in the reply is checked. When it passes, every open item
-    is marked shown and every open result is closed, except a result with pushed false while Remote
-    Control is on: that one stays open, so it is in every message until a push that held it was sent
-    or a later passing reply shows it with Remote Control off.
+  - stop-check passes when the list is empty. Otherwise the first of these four rules that holds
+    decides, where the reply is last_assistant_message with trailing whitespace stripped:
+      1. The reply ends with exactly the output of compose: it passes, and every open item is marked
+         shown and every open result is closed, except a result with pushed false while Remote
+         Control is on: that one stays open, so it is in every message until a push that held it
+         was sent or a later passing reply shows it with Remote Control off.
+      2. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
+         blocked a second time.
+      3. The turn is typed, no open item has shown false, and the reply holds the marker and name
+         of an open item, as its line in the list starts: it passes and changes no state. typed is
+         read from <dir>/turn.json; a missing or unreadable file counts as untyped.
+      4. Anything else: it blocks the stop, with the whole list in its reason.
   - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
     starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
@@ -263,16 +273,26 @@ def block(item, by_name):
 
 
 def compose(state, orders_text):
-    """The list: every open item whole, or "" when none is open."""
+    """The list: the short line of every open item, or "" when none is open."""
     by_name = numbers(orders_text)
-    return "\n\n".join(block(item, by_name) for item in open_items(state, by_name))
+    return "\n".join(line(item, by_name) for item in open_items(state, by_name))
+
+
+def show(state, orders_text, number, letter):
+    """The newest result and the open questions of order <number> whole, or only the question with
+    this letter. "" when there is none."""
+    by_name = numbers(orders_text)
+    mine = [item for item in state["items"] if by_name.get(item.get("item"), (None,))[0] == number]
+    results = [item for item in mine if item["kind"] != "decision"][-1:]
+    asked = [item for item in open_items({"items": mine}, by_name) if item["kind"] == "decision"]
+    chosen = [item for item in asked if item.get("letter") == letter] if letter else results + asked
+    return "\n\n".join(block(item, by_name) for item in chosen)
 
 
 def push_text(state, orders_text):
-    """The push: `<N> need you`, then the short line of every open item."""
-    by_name = numbers(orders_text)
-    items = open_items(state, by_name)
-    return "\n".join([f"{len(items)} need you"] + [line(item, by_name) for item in items])
+    """The push: `<N> need you`, then the list."""
+    text = compose(state, orders_text)
+    return f"{len(text.splitlines())} need you\n{text}"
 
 
 def rundown(folder, state, orders_text):
@@ -334,19 +354,32 @@ def remote_control_on(path):
 
 def stop_check(folder, hook):
     state = load(folder)
-    text = compose(state, orders(folder))
+    orders_text = orders(folder)
+    text = compose(state, orders_text)
     if not text:
         return 0
-    if not (hook.get("last_assistant_message") or "").rstrip().endswith(text):
-        print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
+    reply = (hook.get("last_assistant_message") or "").rstrip()
+    if reply.endswith(text):
+        remote = remote_control_on(hook.get("transcript_path"))
+        for item in state["items"]:
+            if item["state"] == "open":
+                item["shown"] = True
+                if item["kind"] != "decision" and (item.get("pushed") or not remote):
+                    item["state"] = "closed"
+        save(folder, state)
         return 0
-    remote = remote_control_on(hook.get("transcript_path"))
-    for item in state["items"]:
-        if item["state"] == "open":
-            item["shown"] = True
-            if item["kind"] != "decision" and (item.get("pushed") or not remote):
-                item["state"] = "closed"
-    save(folder, state)
+    if hook.get("stop_hook_active"):
+        return 0
+    try:
+        with open(os.path.join(folder, "turn.json")) as file:
+            typed = json.load(file)["typed"] is True
+    except (OSError, ValueError, TypeError, KeyError):
+        typed = False
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    if typed and all(item.get("shown") for item in items) and any(head(item, by_name) in reply for item in items):
+        return 0
+    print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
     return 0
 
 
@@ -449,6 +482,7 @@ def main():
     add_parser.add_argument("--ref", required=True)
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
+    commands.add_parser("show").add_argument("target", type=target)
     commands.add_parser("list")
     commands.add_parser("rundown")
     close_parser = commands.add_parser("close")
@@ -535,6 +569,14 @@ def main():
         text = compose(state, orders_text)
         if text:
             print(text)
+        return 0
+    elif options.command == "show":
+        text = show(state, orders_text, *options.target)
+        if not text:
+            number, letter = options.target
+            print(f"outbox: nothing to show for {number}{'.' + letter if letter else ''}", file=sys.stderr)
+            return 1
+        print(text)
         return 0
     elif options.command == "rundown":
         text = rundown(options.dir, state, orders_text)
