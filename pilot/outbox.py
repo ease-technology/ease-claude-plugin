@@ -8,8 +8,8 @@ of the item's `## <n>. <name>` heading in <dir>/orders.md, so its number is look
 survives a renumbered day. `text` is the short line of at most 14 words, and `reason` has at most 30.
 For a decision, `text` is the question and `reason` is why it is asked; for a result, `text` is what
 happened and `reason` is what it means for Juan. Items saved before reasons were stored have none and
-still work. `state` is open or closed; the old states new, sent and later are read as open. Every
-write goes to a temp file and then os.replace. Standard library only.
+print as their one short line everywhere. `state` is open or closed; the old states new, sent and
+later are read as open. Every write goes to a temp file and then os.replace. Standard library only.
 
 A decision (a question) is the ASK JUAN entry at its ref <file>#<n>: the text of <file> from the line
 that starts with `<n>. ` up to the next numbered entry. The entry starts with ASK JUAN, after an
@@ -38,11 +38,11 @@ A letter is stored on the item and never changes. A lone question has none.
                                            each of its answered questions with his answer. If they cover
                                            the question, do not ask it; if they do not, add it again with
                                            that number. A result never needs N
-  compose                                  the list: the short line of every open item, or nothing
+  compose                                  the list: every open item with its reason, or nothing
   show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
                                            and its open questions; <n>.<letter> is that question alone
   list                                     the open items, one line each, with kind, ref and state
-  rundown                                  one line per order of the day, with its state
+  rundown                                  one entry per order of the day: its open items, or its state
   close <n>|<n>.<letter>... [--answer "<words>"]
                                            closes the open question of each item n and stores the
                                            answer on it. <n> alone is refused, naming the letters,
@@ -55,15 +55,18 @@ A letter is stored on the item and never changes. A lone question has none.
   push-result                              PostToolUse hook for PushNotification
   remote-control <config_dir> <session_id> prints on or off for that session's transcript
 
-Every item line that code prints starts with the marker of its order: `🔳 <n>` for an open order,
-paused ones included, and `✅ <n>` for one whose heading ends with ` (closed)`, with `.<letter>` after
-the number for a lettered question. When two headings share a name, the open one is the order. A
-paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is not in
-orders.md has the marker `🔳` with no number. No line starts with digits and a dot.
+The first line of every item and order that code prints starts with the marker of its order: `🔳 <n>`
+for an open order, paused ones included, and `✅ <n>` for one whose heading ends with ` (closed)`, with
+`.<letter>` after the number for a lettered question. When two headings share a name, the open one is
+the order. A paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is
+not in orders.md has the marker `🔳` with no number. None of these lines starts with digits and a dot.
 
-compose prints one line per open item, `<marker> <name>: <text>`, the results first and then the
-questions, each group in Juan's order and an order's questions by letter. It prints nothing only
-when no item is open, changes no state, and reads only outbox.json and orders.md.
+The short line of an item is `<marker> <name>: <text>`. compose prints each open item on two lines,
+with one blank line between items. A question is `<marker> <name>: <reason>` with its text on the
+next line, and a result is its short line with its reason on the next line. An item with no reason is
+its short line alone. The results come first and then the questions, each group in Juan's order and an
+order's questions by letter. It prints nothing only when no item is open, changes no state, and reads
+only outbox.json and orders.md.
 
 show prints items whole, as blocks with one blank line between them, and changes no state.
   - A result is its short line, then its stored entry word for word.
@@ -71,13 +74,17 @@ show prints items whole, as blocks with one blank line between them, and changes
     its Run: line when it has one, and the question last. A question saved with no stored parts is
     its short line alone.
 
-The push text is the line `<N> need you`, then the output of compose.
+The push text is the line `<N> need you`, where N is the number of open items, then the short line of
+each one, in the order of compose.
 
-rundown prints one line per `## <n>. <name>` heading of orders.md, in file order, as
-`<marker> <name>: <state>`. The state is the first of these that holds: closed; paused; waiting on
-you, when the order has an open question; waits until <time>; moving; not moving. Paused, waiting
-on a time and moving are read as watcher.py reads them, with the sessions of <dir>/watcher-state.json;
-a missing or unreadable snapshot means no session is moving.
+rundown prints one entry per `## <n>. <name>` heading of orders.md, in file order. An order with open
+items, closed and paused orders included, is all of them, exactly as compose prints them. Any other
+order is the line `<marker> <name>: <state>`, where the state is the first of these that holds: closed;
+paused; waits until <time>; moving; not moving. In place of moving or not moving stands the order's
+newest result, when it has one, as compose prints it. When two headings share a name, the items and
+results are only under the one that is the order. An entry of more than one line has a blank line before
+and after it. Paused, waiting on a time and moving are read as watcher.py reads them, with the sessions
+of <dir>/watcher-state.json; a missing or unreadable snapshot means no session is moving.
 
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
@@ -291,6 +298,17 @@ def line(item, by_name):
     return f"{head(item, by_name)}{': ' if item.get('item') else ' '}{item['text']}"
 
 
+def listed(item, by_name):
+    """The item as the list prints it: a question's reason and then its text, or a result's text and
+    then its reason, on two lines. An item with no reason is its short line."""
+    reason = item.get("reason")
+    if not reason:
+        return line(item, by_name)
+    if item["kind"] == "decision":
+        return f"{head(item, by_name)}: {reason}\n{item['text']}"
+    return f"{line(item, by_name)}\n{reason}"
+
+
 def block(item, by_name):
     """The item whole: a result's short line and stored entry, or a question's marker line, labelled
     lines and question. A question with no stored parts is its short line."""
@@ -303,9 +321,9 @@ def block(item, by_name):
 
 
 def compose(state, orders_text):
-    """The list: the short line of every open item, or "" when none is open."""
+    """The list: every open item with its reason, one blank line between them, or "" when none is open."""
     by_name = numbers(orders_text)
-    return "\n".join(line(item, by_name) for item in open_items(state, by_name))
+    return "\n\n".join(listed(item, by_name) for item in open_items(state, by_name))
 
 
 def show(state, orders_text, number, letter):
@@ -320,31 +338,46 @@ def show(state, orders_text, number, letter):
 
 
 def push_text(state, orders_text):
-    """The push: `<N> need you`, then the list."""
-    text = compose(state, orders_text)
-    return f"{len(text.splitlines())} need you\n{text}"
+    """The push: `<N> need you`, then the short line of each of the N open items."""
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    return "\n".join([f"{len(items)} need you", *(line(item, by_name) for item in items)])
 
 
 def rundown(folder, state, orders_text):
-    """One line per heading of orders.md, in file order: `<marker> <name>: <state>`."""
-    asked = {item.get("item") for item in state["items"] if item["kind"] == "decision" and item["state"] == "open"}
+    """One entry per heading of orders.md, in file order: the order's open items as the list prints them,
+    or else one line with its state, where its newest result replaces moving and not moving."""
     sessions = (watcher.load_saved(os.path.join(folder, "watcher-state.json")) or {}).get("sessions", {})
     now = datetime.now()
-    found = []
-    for number, name, closed, lines, paused in watcher.day(orders_text):
+    by_name, chosen = numbers(orders_text), headings(orders_text)
+    entries = []
+    for order in watcher.day(orders_text):
+        number, name, closed, lines, paused = order
+        mine = []
+        if chosen.get(name) == order:
+            del chosen[name]  # so an identical second heading does not print them again
+            mine = [item for item in state["items"] if item.get("item") == name]
+        still_open = open_items({"items": mine}, by_name)
+        results = [item for item in mine if item["kind"] != "decision"]
         until = next((watcher.WAITS.match(text)[1] for text in lines if watcher.waiting([text], now)), None)
         if closed:
             status = "closed"
         elif paused:
             status = "paused"
-        elif name in asked:
-            status = "waiting on you"
         elif until:
             status = f"waits until {until}"
         else:
             status = "moving" if watcher.moving(lines, sessions) else "not moving"
-        found.append(f"{marker(number, closed)} {name}: {status}")
-    return "\n".join(found)
+        if still_open:
+            entries.append("\n\n".join(listed(item, by_name) for item in still_open))
+        elif results and status in ("moving", "not moving"):
+            entries.append(listed(results[-1], by_name))
+        else:
+            entries.append(f"{marker(number, closed)} {name}: {status}")
+    text = "".join(entries[:1])
+    for above, below in zip(entries, entries[1:]):
+        text += ("\n\n" if "\n" in above + below else "\n") + below
+    return text
 
 
 def close_refs(state, refs):
