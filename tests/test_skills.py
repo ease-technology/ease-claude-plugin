@@ -7,6 +7,7 @@ from pilot import outbox
 
 SKILLS = pathlib.Path(__file__).parent.parent / "skills"
 INSTRUCTIONS = SKILLS.parent / "pilot" / "instructions.md"
+README = SKILLS.parent / "README.md"
 GUARD_HOOK = (
     'command: python3 "${CLAUDE_PLUGIN_ROOT}/pilot/guard.py" --config ~/ease/.ease-context/pilot/workspaces.json'
     " --allow-pilot-commands"
@@ -331,8 +332,25 @@ def test_pilot_instructions_name_the_same_rules():
         assert term in text, term
 
 
+def test_readme_names_the_same_rules():
+    text = README.read_text()
+    for term in (
+        "`add` refuses an item with no reason, a reason over 30 words or a short line over 14",
+        "`add` refuses a new question on it the first time and shows your earlier words",
+        "two lines per item with a blank line between items",
+        "checks only the markers, one for each open item, and never compares words",
+        "at most once per turn",
+        "News stays in the list until a reply to a message you typed has shown it",
+        "A wake or a push alone never removes it.",
+        "a finished `- [x]` line of your list with no news saved for its order",
+        "its last news, when it has any, stands in place of moving or not moving",
+        "It does not run after a `!` command of yours",
+    ):
+        assert term in text, term
+
+
 def test_pilot_rules_hold_no_replaced_rule():
-    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS):
+    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS, README):
         text = path.read_text()
         for term in (
             "3 short lines",
@@ -346,12 +364,16 @@ def test_pilot_rules_hold_no_replaced_rule():
             "A result leaves it after the reply that shows it",
             "A done order is not announced",
             "only when Juan asked to hear about it",
+            "may instead give the questions in short",
+            "one short line per item",
+            "one line per order of the day",
+            "moving, waiting on you, waits until",
         ):
             assert term not in text, f"{path.name}: {term}"
 
 
 def test_every_outbox_add_example_has_a_reason_and_passes_the_limits():
-    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS):
+    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS, README):
         examples = re.findall(r"outbox\.py (add --kind [^`]*)`", path.read_text())
         assert examples, path.name
         for example in examples:
