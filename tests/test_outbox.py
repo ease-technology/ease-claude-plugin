@@ -44,6 +44,7 @@ BLOCK = (
     "Run: `gh pr merge 3`\n"
     "Merge PR 3 into main?\n"
 )
+REASON = "The client wants it live before Friday."
 
 
 def outbox(folder, *args):
@@ -64,13 +65,13 @@ def write_entry(folder, ref, text=ENTRY):
         file.write(text.format(n=number))
 
 
-def add(folder, kind, ref, text, item=1):
+def add(folder, kind, ref, text, item=1, reason=REASON):
     """Adds an item; a question whose ref is `<file>#<n>` first gets a whole ASK JUAN entry there."""
     if not (folder / "orders.md").exists():
         day(folder)
     if kind == "decision" and "#" in ref and f"{ref.split('#')[1]}. " not in read(folder / ref.split("#")[0]):
         write_entry(folder, ref)
-    result = outbox(folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, *text.split())
+    result = outbox(folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, "--reason", reason, *text.split())
     assert result.returncode == 0, result.stderr
     return result
 
@@ -87,10 +88,14 @@ def states(folder):
     return {ref: item["state"] for ref, item in items(folder).items()}
 
 
-def refuse(folder, ref, *words, item=1):
-    """A refused add of a question: its exit code is 1 and outbox.json is byte-identical. Returns stderr."""
+def refuse(folder, ref, *words, item=1, kind="decision", reason=REASON):
+    """A refused add: its exit code is 1 and outbox.json is byte-identical. A reason of None leaves
+    --reason out. Returns stderr."""
     before = read(folder / "outbox.json")
-    result = outbox(folder, "add", "--kind", "decision", "--item", str(item), "--ref", ref, *(words or ["Merge", "PR", "3?"]))
+    given = [] if reason is None else ["--reason", reason]
+    result = outbox(
+        folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, *given, *(words or ["Merge", "PR", "3?"])
+    )
     assert result.returncode == 1, result.stdout
     assert read(folder / "outbox.json") == before
     return result.stderr
@@ -117,10 +122,10 @@ def test_add_refuses_an_empty_item(tmp_path):
 def test_add_needs_an_item_of_the_day(tmp_path):
     day(tmp_path)
     for args in (["--item", "9"], []):
-        result = outbox(tmp_path, "add", "--kind", "result", *args, "--ref", "a.md#1", "Merge", "PR", "3?")
+        result = outbox(tmp_path, "add", "--kind", "result", *args, "--ref", "a.md#1", "--reason", REASON, "Merge", "PR", "3?")
         assert result.returncode != 0
     assert result.stderr.endswith("the following arguments are required: --item\n")
-    result = outbox(tmp_path, "add", "--kind", "result", "--item", "9", "--ref", "a.md#1", "Merge", "PR", "3?")
+    result = outbox(tmp_path, "add", "--kind", "result", "--item", "9", "--ref", "a.md#1", "--reason", REASON, "Merge", "PR", "3?")
     assert result.stderr == "outbox: no item 9 in orders.md\n"
     assert not (tmp_path / "outbox.json").exists()
 
@@ -128,8 +133,37 @@ def test_add_needs_an_item_of_the_day(tmp_path):
 def test_add_joins_words_with_single_spaces(tmp_path):
     day(tmp_path)
     write_entry(tmp_path, "a.md#1")
-    outbox(tmp_path, "add", "--kind", "decision", "--item", "1", "--ref", "a.md#1", "Merge  PR 3?", "yes")
-    assert items(tmp_path)["a.md#1"]["text"] == "Merge PR 3? yes"
+    reason = " It is  ready,\n and tested. "
+    outbox(
+        tmp_path, "add", "--kind", "decision", "--item", "1", "--ref", "a.md#1", "--reason", reason, "Merge  PR 3?", "yes"
+    )
+    item = items(tmp_path)["a.md#1"]
+    assert (item["text"], item["reason"]) == ("Merge PR 3? yes", "It is ready, and tested.")
+
+
+@pytest.mark.parametrize("kind", ["decision", "result"])
+def test_add_takes_a_reason_of_30_words_and_refuses_none_or_31_leaving_the_file_unchanged(tmp_path, kind):
+    thirty = " ".join(["word"] * 30)
+    assert add(tmp_path, kind, "d.md#1", "Merge PR 3?", reason=thirty).stdout == "added\n"
+    assert items(tmp_path)["d.md#1"]["reason"] == thirty
+    write_entry(tmp_path, "d.md#2")
+    for reason, count in [(None, 0), ("", 0), (" \n ", 0), (thirty + " word", 31)]:
+        assert refuse(tmp_path, "d.md#2", kind=kind, reason=reason) == (
+            f"outbox: reason has {count} words; the limit is 30\n"
+        )
+
+
+@pytest.mark.parametrize(
+    "reason, word",
+    [("Option b: is cheaper.", "b:"), ("The session pilot-login waits for it.", "pilot-login")],
+)
+def test_a_bare_letter_or_an_internal_name_in_a_reason_is_refused_for_a_question_only(tmp_path, reason, word):
+    add(tmp_path, "result", "r1", "Login PR is ready", reason=reason)
+    assert items(tmp_path)["r1"]["reason"] == reason
+    write_entry(tmp_path, "d.md#1")
+    assert refuse(tmp_path, "d.md#1", reason=reason) == (
+        f"outbox: {word!r} is a bare letter or an internal name; say it in plain words\n"
+    )
 
 
 def test_duplicate_ref_is_a_no_op(tmp_path):
@@ -148,7 +182,7 @@ def test_a_question_is_stored_whole_and_outlives_its_file(tmp_path):
     item = items(tmp_path)["d.md#1"]
     assert item.pop("at").endswith("+00:00")
     assert item == {
-        "ref": "d.md#1", "kind": "decision", "item": "Login page", "text": "Merge PR 3?", "state": "open",
+        "ref": "d.md#1", "kind": "decision", "item": "Login page", "text": "Merge PR 3?", "reason": REASON, "state": "open",
         **PARTS, "pushed": False, "shown": False,
     }
 
@@ -572,7 +606,7 @@ def test_close_stores_the_answer_and_the_question_is_never_asked_again(tmp_path)
     assert stored["d.md#2"]["state"] == "open" and "answer" not in stored["d.md#2"]
     assert outbox(tmp_path, "compose").stdout == "🔳 2.b Deploy: Drop the old table?\n"
     before = (tmp_path / "outbox.json").read_bytes()
-    result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "d.md#1", "Merge", "PR", "3?")
+    result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "d.md#1", "--reason", REASON, "Merge", "PR", "3?")
     assert (result.returncode, result.stdout, result.stderr) == (1, "", "already answered: yes, merge\n")
     assert (tmp_path / "outbox.json").read_bytes() == before
     assert add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=2).stdout == "already in the outbox\n"
@@ -1285,7 +1319,7 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     # 4. Closing 2.a keeps its answer, and the same question is refused with it.
     assert outbox(tmp_path, "close", "2.a", "--answer", "yes").returncode == 0
     assert the_list(tmp_path) == LOGIN + "\n" + DEPLOY_B
-    result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "decisions.md#1", "Deploy", "it?")
+    result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "decisions.md#1", "--reason", REASON, "Deploy", "it?")
     assert (result.returncode, result.stderr) == (1, "already answered: yes\n")
 
     # 5. An untyped turn with nothing new shows nothing; after a result, the last batch is the list.

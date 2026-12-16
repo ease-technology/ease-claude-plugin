@@ -3,11 +3,13 @@
 
 Run as `outbox.py --dir <pilot folder> <command>`. The state lives in <dir>/outbox.json as
 {"items": [...], "sent": [{at, text}, ...]}; a missing file counts as empty. Every item has ref,
-kind, item, text, state, at (the UTC time it was added), pushed and shown. `item` is the name of the
-item's `## <n>. <name>` heading in <dir>/orders.md, so its number is looked up there and survives a
-renumbered day. `text` is the short line of at most 14 words. `state` is open or closed; the old
-states new, sent and later are read as open. Every write goes to a temp file and then os.replace.
-Standard library only.
+kind, item, text, reason, state, at (the UTC time it was added), pushed and shown. `item` is the name
+of the item's `## <n>. <name>` heading in <dir>/orders.md, so its number is looked up there and
+survives a renumbered day. `text` is the short line of at most 14 words, and `reason` has at most 30.
+For a decision, `text` is the question and `reason` is why it is asked; for a result, `text` is what
+happened and `reason` is what it means for Juan. Items saved before reasons were stored have none and
+still work. `state` is open or closed; the old states new, sent and later are read as open. Every
+write goes to a temp file and then os.replace. Standard library only.
 
 A decision (a question) is the ASK JUAN entry at its ref <file>#<n>: the text of <file> from the line
 that starts with `<n>. ` up to the next numbered entry. The entry starts with ASK JUAN, after an
@@ -20,14 +22,16 @@ When an item has several open questions they are lettered in the order added: th
 gives the first one `a` and takes `b`, and a later one takes the letter after the highest open one.
 A letter is stored on the item and never changes. A lone question has none.
 
-  add --kind decision|result --item <n> --ref <ref> <short line...>
-                                           refuses a short line of 15 or more words and an item number
-                                           not in orders.md. For a question it also refuses a bare
-                                           letter or an internal name in the short line, and an entry
-                                           that cannot be read, does not start with ASK JUAN, or lacks
-                                           one of the four lines. A ref that was closed with an answer
-                                           is refused with `already answered: <answer>`; any other ref
-                                           already in the outbox changes nothing
+  add --kind decision|result --item <n> --ref <ref> --reason "<words>" <short line...>
+                                           refuses an empty short line or one of 15 or more words, a
+                                           missing or empty reason or one of 31 or more words, and an
+                                           item number not in orders.md. For a question it also refuses
+                                           a bare letter or an internal name in the short line or the
+                                           reason, and an entry that cannot be read, does not start
+                                           with ASK JUAN, or lacks one of the four lines. A ref that
+                                           was closed with an answer is refused with `already answered:
+                                           <answer>`; any other ref already in the outbox changes
+                                           nothing
   compose                                  the list: the short line of every open item, or nothing
   show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
                                            and its open questions; <n>.<letter> is that question alone
@@ -118,6 +122,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import watcher  # noqa: E402
 
 MAX_WORDS = 14
+MAX_REASON = 30
 SESSION_LINK = "https://claude.ai/code/session_"
 BACKSTOP = "ease pilot backstop tick"
 STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
@@ -491,6 +496,7 @@ def main():
     add_parser.add_argument("--kind", required=True, choices=["decision", "result"])
     add_parser.add_argument("--item", required=True, type=int)
     add_parser.add_argument("--ref", required=True)
+    add_parser.add_argument("--reason", default="")
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
     commands.add_parser("show").add_argument("target", type=target)
@@ -532,6 +538,11 @@ def main():
         if count == 0 or count > MAX_WORDS:
             print(f"outbox: item has {count} words; the limit is {MAX_WORDS}", file=sys.stderr)
             return 1
+        reason = " ".join(options.reason.split())
+        count = len(reason.split())
+        if count == 0 or count > MAX_REASON:
+            print(f"outbox: reason has {count} words; the limit is {MAX_REASON}", file=sys.stderr)
+            return 1
         old = next((item for item in state["items"] if item["ref"] == options.ref), None)
         if old and old["state"] == "closed" and old.get("answer"):
             print(f"already answered: {old['answer']}", file=sys.stderr)
@@ -543,10 +554,12 @@ def main():
         if name is None:
             print(f"outbox: no item {options.item} in orders.md", file=sys.stderr)
             return 1
-        item = {"ref": options.ref, "kind": options.kind, "item": name, "text": text, "state": "open"}
+        item = {
+            "ref": options.ref, "kind": options.kind, "item": name, "text": text, "reason": reason, "state": "open",
+        }
         whole = entry(options.ref)
         if options.kind == "decision":
-            word = internal(text, orders_text)
+            word = internal(text, orders_text) or internal(reason, orders_text)
             if word:
                 print(f"outbox: {word!r} is a bare letter or an internal name; say it in plain words", file=sys.stderr)
                 return 1
