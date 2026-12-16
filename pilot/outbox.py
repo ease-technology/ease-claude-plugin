@@ -84,10 +84,12 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
          of an open item, as its line in the list starts: it passes and changes no state. typed is
          read from <dir>/turn.json; a missing or unreadable file counts as untyped.
       4. Anything else: it blocks the stop, with the whole list in its reason.
-  - prompt-check writes <dir>/turn.json as {"typed", "displayed"}: typed is false when the prompt
-    starts with `<task-notification>`, the turn a background task's exit starts, or holds
+  - prompt-check writes <dir>/turn.json as {"typed", "prompt_id", "displayed"}: typed is false when
+    the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
-    list this turn last showed, starts empty. It never blocks.
+    list this turn last showed, starts empty. An untyped prompt with the same prompt_id as a stored
+    typed turn is a notification landing in the middle of it, and leaves the file as it is. It never
+    blocks.
   - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
     with nothing, except a final batch that comes while an open item has shown false and compose
     differs from displayed: that batch is replaced by exactly the output of compose, which is stored
@@ -386,7 +388,16 @@ def stop_check(folder, hook):
 def prompt_check(folder, hook):
     prompt = str(hook.get("prompt") or "")
     typed = not (prompt.startswith("<task-notification>") or BACKSTOP in prompt)
-    write(folder, "turn.json", {"typed": typed, "displayed": ""})
+    prompt_id = hook.get("prompt_id")
+    if not typed and prompt_id:
+        try:
+            with open(os.path.join(folder, "turn.json")) as file:
+                turn = json.load(file)
+            if turn["typed"] is True and turn["prompt_id"] == prompt_id:
+                return 0
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    write(folder, "turn.json", {"typed": typed, "prompt_id": prompt_id, "displayed": ""})
     return 0
 
 

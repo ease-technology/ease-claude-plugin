@@ -701,8 +701,11 @@ TASK_PROMPT = (
 )
 
 
-def prompt(folder, text, session_id=PILOT):
-    return hook(folder, "prompt-check", {"session_id": session_id, "hook_event_name": "UserPromptSubmit", "prompt": text})
+def prompt(folder, text, session_id=PILOT, prompt_id=None):
+    payload = {"session_id": session_id, "hook_event_name": "UserPromptSubmit", "prompt": text}
+    if prompt_id is not None:
+        payload["prompt_id"] = prompt_id
+    return hook(folder, "prompt-check", payload)
 
 
 def display(folder, final=True, index=0, delta="Checked the workers.", session_id=PILOT):
@@ -912,9 +915,9 @@ def turn(folder):
 def test_prompt_check_records_whether_juan_typed_the_turn_and_never_blocks(tmp_path):
     (tmp_path / "pilot.session").write_text(PILOT)
     assert ok(prompt(tmp_path, "8.a yes"))
-    assert turn(tmp_path) == {"typed": True, "displayed": ""}
+    assert turn(tmp_path) == {"typed": True, "prompt_id": None, "displayed": ""}
     assert ok(prompt(tmp_path, TASK_PROMPT))
-    assert turn(tmp_path) == {"typed": False, "displayed": ""}
+    assert turn(tmp_path) == {"typed": False, "prompt_id": None, "displayed": ""}
 
 
 @pytest.mark.parametrize("text", [
@@ -925,7 +928,7 @@ def test_prompt_check_records_whether_juan_typed_the_turn_and_never_blocks(tmp_p
 def test_a_backstop_tick_is_not_typed_by_juan(tmp_path, text):
     (tmp_path / "pilot.session").write_text(PILOT)
     assert ok(prompt(tmp_path, text))
-    assert turn(tmp_path) == {"typed": False, "displayed": ""}
+    assert turn(tmp_path) == {"typed": False, "prompt_id": None, "displayed": ""}
 
 
 def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
@@ -948,7 +951,7 @@ def test_an_untyped_turn_shows_the_list_once_in_place_of_the_final_batch(tmp_pat
     # the reply repeated after a stop-check block does not show it again
     assert shown_as(display(tmp_path, final=False, index=0)) == ""
     assert shown_as(display(tmp_path, final=True, index=1)) == ""
-    assert turn(tmp_path) == {"typed": False, "displayed": listed}
+    assert turn(tmp_path) == {"typed": False, "prompt_id": None, "displayed": listed}
     assert ok(stop(tmp_path, last_assistant_message=listed))
     assert ok(prompt(tmp_path, TASK_PROMPT))
     assert shown_as(display(tmp_path, final=True)) == ""
@@ -976,6 +979,54 @@ def test_a_typed_turn_gets_no_replacement(tmp_path):
     assert ok(prompt(tmp_path, "how's it going"))
     for final in (False, True):
         assert shown_as(display(tmp_path, final=final)) is None
+
+
+def test_a_notification_in_the_middle_of_a_typed_turn_leaves_it_typed(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "how's it going", prompt_id="p1"))
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    for final in (False, True):
+        assert shown_as(display(tmp_path, final=final)) is None
+    assert turn(tmp_path)["typed"] is True
+
+
+def test_a_notification_after_a_typed_turn_ended_starts_an_untyped_turn(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
+    assert ok(prompt(tmp_path, "how's it going", prompt_id="p1"))
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p2"))
+    assert turn(tmp_path)["typed"] is False
+    for final in (False, True):
+        assert shown_as(display(tmp_path, final=final)) == ""
+
+
+def test_a_message_typed_during_an_untyped_turn_makes_it_typed_for_good(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert ok(prompt(tmp_path, "how's it going", prompt_id="p1"))
+    assert turn(tmp_path)["typed"] is True
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert turn(tmp_path)["typed"] is True
+
+
+@pytest.mark.parametrize("typed_id, task_id", [("p1", None), ("", "")], ids=["missing", "empty"])
+def test_a_notification_without_a_prompt_id_is_an_untyped_turn(tmp_path, typed_id, task_id):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "how's it going", prompt_id=typed_id))
+    assert turn(tmp_path)["typed"] is True
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id=task_id))
+    assert turn(tmp_path)["typed"] is False
+
+
+@pytest.mark.parametrize("stored", [None, "{not json", "[]", '{"typed": true, "displayed": ""}'],
+                         ids=["missing", "not json", "not an object", "no prompt_id"])
+def test_a_notification_with_no_usable_stored_turn_is_an_untyped_turn(tmp_path, stored):
+    pilot_outbox(tmp_path)
+    if stored is not None:
+        (tmp_path / "turn.json").write_text(stored)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert turn(tmp_path)["typed"] is False
+    assert turn(tmp_path)["prompt_id"] == "p1"
 
 
 # push-check and push-result
