@@ -89,18 +89,20 @@ of <dir>/watcher-state.json; a missing or unreadable snapshot means no session i
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
-  - stop-check passes when the list is empty. Otherwise the first of these four rules that holds
-    decides, where the reply is last_assistant_message with trailing whitespace stripped:
-      1. The reply ends with exactly the output of compose: it passes, and every open item is marked
-         shown and every open result is closed, except a result with pushed false while Remote
-         Control is on: that one stays open, so it is in every message until a push that held it
-         was sent or a later passing reply shows it with Remote Control off.
-      2. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
+  - stop-check looks in the reply, last_assistant_message, for the marker of every open item and never
+    compares words. A marker must appear at least as many times as there are open items with it,
+    because news and a question of one order share theirs; `🔳 1` is not found in `🔳 10` or `🔳 1.a`,
+    nor the `🔳` of an order not in orders.md in `🔳 1`. typed is read from <dir>/turn.json; a missing
+    or unreadable file counts as untyped. The first of these rules that holds decides:
+      1. No item is open: it passes.
+      2. The turn is not typed and no open item has shown false: it passes.
+      3. Every marker appears often enough: it passes and every open item is marked shown. On a typed
+         turn every open result is also closed, except one with pushed false while Remote Control is
+         on. Nothing else closes a result but drop, so news shown on a wake or pushed stays in the list.
+      4. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
          blocked a second time.
-      3. The turn is typed, no open item has shown false, and the reply holds the marker and name
-         of an open item, as its line in the list starts: it passes and changes no state. typed is
-         read from <dir>/turn.json; a missing or unreadable file counts as untyped.
-      4. Anything else: it blocks the stop, with the whole list in its reason.
+      5. Anything else: it blocks the stop. The reason names the missing markers, with `(<found> of
+         <needed>)` when a marker is needed more than once, and holds the whole list.
   - prompt-check writes <dir>/turn.json as {"typed", "prompt_id", "displayed"}: typed is false when
     the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
@@ -116,9 +118,8 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     item has pushed false, and any push that is not exactly the push text, which it then names. It
     records nothing.
   - push-result records a push only when the tool's answer has `pushSent: true`: every open item
-    whose short line the message held is marked pushed, each such result that was already shown is
-    closed, and the message is appended to `sent`. Any other answer records nothing, so the same
-    push is accepted again.
+    whose short line the message held is marked pushed, and the message is appended to `sent`. It
+    closes nothing. Any other answer records nothing, so the same push is accepted again.
 Remote Control is off when the transcript's last remote_session_change url is not a claude.ai
 session link, when there is no such line, or when the transcript cannot be read.
 """
@@ -129,6 +130,7 @@ import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -138,7 +140,10 @@ MAX_WORDS = 14
 MAX_REASON = 30
 SESSION_LINK = "https://claude.ai/code/session_"
 BACKSTOP = "ease pilot backstop tick"
-STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
+STOP_REASON = (
+    "Missing from your reply: {missing}. Write the reply again with every open item by its marker and order "
+    "name, one marker for each item, in your own words or copied from this list:\n{items}"
+)
 NUMBERED = re.compile(r"\d+\. ")
 LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
 LABEL = re.compile(rf"({'|'.join(LABELS)}):\s*(.*)")
@@ -284,11 +289,28 @@ def marker(number, closed, letter=None):
     return f"{sign} {number}.{letter}" if letter else f"{sign} {number}"
 
 
+def marker_of(item, by_name):
+    number, closed, _ = by_name.get(item.get("item"), (None, False, False))
+    return marker(number, closed, item.get("letter"))
+
+
+def missing(items, by_name, reply):
+    """The markers that the reply holds fewer times than there are items with them, each followed by
+    `(<found> of <needed>)` when it is needed more than once."""
+    short = []
+    for mark, needed in Counter(marker_of(item, by_name) for item in items).items():
+        longer = r"\d|\.[a-z]" if mark[-1].isalnum() else r" ?\d"  # what would make it another marker
+        found = len(re.findall(f"{re.escape(mark)}(?!{longer})", reply))
+        if found < needed:
+            short.append(f"{mark} ({found} of {needed})" if needed > 1 else mark)
+    return short
+
+
 def head(item, by_name):
     """The item's marker and the name of its order, with `, paused` for a paused order."""
     name = item.get("item")
-    number, closed, paused = by_name.get(name, (None, False, False))
-    start = marker(number, closed, item.get("letter"))
+    paused = by_name.get(name, (None, False, False))[2]
+    start = marker_of(item, by_name)
     return f"{start} {name}{', paused' if paused else ''}" if name else start
 
 
@@ -418,31 +440,30 @@ def remote_control_on(path):
 def stop_check(folder, hook):
     state = load(folder)
     orders_text = orders(folder)
-    text = compose(state, orders_text)
-    if not text:
-        return 0
-    reply = (hook.get("last_assistant_message") or "").rstrip()
-    if reply.endswith(text):
-        remote = remote_control_on(hook.get("transcript_path"))
-        for item in state["items"]:
-            if item["state"] == "open":
-                item["shown"] = True
-                if item["kind"] != "decision" and (item.get("pushed") or not remote):
-                    item["state"] = "closed"
-        save(folder, state)
-        return 0
-    if hook.get("stop_hook_active"):
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    if not items:
         return 0
     try:
         with open(os.path.join(folder, "turn.json")) as file:
             typed = json.load(file)["typed"] is True
     except (OSError, ValueError, TypeError, KeyError):
         typed = False
-    by_name = numbers(orders_text)
-    items = open_items(state, by_name)
-    if typed and all(item.get("shown") for item in items) and any(head(item, by_name) in reply for item in items):
+    if not typed and all(item.get("shown") for item in items):
         return 0
-    print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
+    short = missing(items, by_name, hook.get("last_assistant_message") or "")
+    if not short:
+        remote = remote_control_on(hook.get("transcript_path"))
+        for item in items:
+            item["shown"] = True
+            if typed and item["kind"] != "decision" and (item.get("pushed") or not remote):
+                item["state"] = "closed"
+        save(folder, state)
+        return 0
+    if hook.get("stop_hook_active"):
+        return 0
+    reason = STOP_REASON.format(missing=", ".join(short), items=compose(state, orders_text))
+    print(json.dumps({"decision": "block", "reason": reason}))
     return 0
 
 
@@ -485,7 +506,7 @@ def push_check(folder, hook):
     if not remote_control_on(hook.get("transcript_path")):
         print(
             "Push refused: Remote Control is off, so send no push. "
-            "End your reply with exactly the output of outbox.py compose.",
+            "What is new goes in your reply.",
             file=sys.stderr,
         )
         return 2
@@ -510,8 +531,6 @@ def push_result(folder, hook):
     for item in state["items"]:
         if item["state"] == "open" and line(item, by_name) in held:
             item["pushed"] = True
-            if item["kind"] != "decision" and item.get("shown"):
-                item["state"] = "closed"
     state.setdefault("sent", []).append({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "text": text})
     save(folder, state)
     return 0

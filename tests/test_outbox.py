@@ -960,7 +960,12 @@ def shown_as(result):
     return output["displayContent"]
 
 
-STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
+def stop_reason(folder, missing):
+    """The reason of a stop blocked for these missing markers: what to do, then the whole list."""
+    return (
+        f"Missing from your reply: {missing}. Write the reply again with every open item by its marker and order "
+        f"name, one marker for each item, in your own words or copied from this list:\n{the_list(folder)}"
+    )
 
 
 def blocked(result):
@@ -993,35 +998,76 @@ def ok(result):
 # stop-check
 
 
-def test_stop_is_blocked_with_the_whole_list_until_the_reply_ends_with_it(tmp_path):
+IN_OTHER_WORDS = "The login PR of 🔳 2 Deploy is up. For 🔳 1 Login page, do we merge it? Say yes or no."
+
+
+@pytest.mark.parametrize("text", ["what do you need from me?", TASK_PROMPT], ids=["typed", "untyped"])
+@pytest.mark.parametrize("reply, missing", [
+    (None, "🔳 2, 🔳 1"),
+    ("Done. The login PR is ready; merge PR 3?", "🔳 2, 🔳 1"),
+    ("The questions are above.", "🔳 2, 🔳 1"),
+    ("On 🔳 1 Login page: the tests pass.", "🔳 2"),
+    ("On ✅ 2 Deploy and 🔳 1 Login page: the tests pass.", "🔳 2"),
+])
+def test_a_reply_that_leaves_out_a_new_item_is_blocked_naming_it_with_the_whole_list(tmp_path, text, reply, missing):
     pilot_outbox(tmp_path)
-    listed = the_list(tmp_path)
-    assert listed == f"🔳 2 Deploy: Login PR is ready\n{REASON}\n\n🔳 1 Login page: {REASON}\nMerge PR 3?"
+    assert ok(prompt(tmp_path, text))
     before = (tmp_path / "outbox.json").read_bytes()
-    for reply, active in [
-        (None, False),
-        ("Done.", False),
-        (listed + "\n\nThat is all.", False),
-        (listed.replace("Login PR is ready", "Login PR is  ready"), False),
-        (listed.removesuffix("Merge PR 3?"), False),
-    ]:
-        for transcript_path in (ON, off(tmp_path)):
-            result = stop(tmp_path, stop_hook_active=active, last_assistant_message=reply, transcript_path=transcript_path)
-            assert blocked(result) == STOP_REASON + listed
+    for transcript_path in (ON, off(tmp_path)):
+        result = stop(tmp_path, last_assistant_message=reply, transcript_path=transcript_path)
+        assert blocked(result) == stop_reason(tmp_path, missing)
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
+@pytest.mark.parametrize("text", ["what do you need from me?", TASK_PROMPT], ids=["typed", "untyped"])
 @pytest.mark.parametrize("reply", [
+    IN_OTHER_WORDS,
+    "**🔳 1**: merge it?\n\n- 🔳 2. It is up.\n\nThat is all.",
     "{list}",
-    "{list}\n\n  \n",
-    "Did the deploy finish? Yes, see above.\n\n{list}",
-    "What do you think? See above for the question.\n{list}",
+    "{list}\n\nThat is all.",
 ])
-def test_a_reply_that_ends_with_the_list_passes_whatever_else_it_says(tmp_path, reply):
+def test_a_reply_that_names_every_open_item_passes_whatever_its_words(tmp_path, text, reply):
     pilot_outbox(tmp_path)
-    result = stop(tmp_path, last_assistant_message=reply.format(list=the_list(tmp_path)))
-    assert ok(result)
+    assert ok(prompt(tmp_path, text))
+    assert ok(stop(tmp_path, last_assistant_message=reply.format(list=the_list(tmp_path))))
     assert all(item["shown"] for item in items(tmp_path).values())
+
+
+def test_news_and_a_question_of_one_order_each_need_the_marker(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "result", "r1", "Login PR is ready", item=1)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    for reply, found in [("Two things wait.", 0), ("🔳 1 Login page: the PR is up. Merge it?", 1)]:
+        result = stop(tmp_path, last_assistant_message=reply)
+        assert blocked(result) == stop_reason(tmp_path, f"🔳 1 ({found} of 2)")
+    assert ok(stop(tmp_path, last_assistant_message="🔳 1 Login page: the PR is up.\n🔳 1 Login page: merge it?"))
+
+
+@pytest.mark.parametrize("reply, missing", [
+    ("🔳 10 Order 10 and 🔳 1.a Order 1 and 🔳 1.b Order 1", "🔳 1"),
+    ("🔳 1 Order 1 and 🔳 10 Order 10 and 🔳 1.b Order 1", "🔳 1.a"),
+    ("🔳 1 Order 1 and 🔳 1.a Order 1 and 🔳 1.b Order 1", "🔳 10"),
+    ("🔳 1, 🔳 10, 🔳 1.a and 🔳 1.b.", None),
+])
+def test_a_marker_is_not_found_inside_a_longer_one(tmp_path, reply, missing):
+    day(tmp_path, "# Day 2026-12-10\n" + "".join(f"## {n}. Order {n}\n" for n in range(1, 11)))
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "result", "r1", "Backup finished", item=1)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
+    add(tmp_path, "decision", "d.md#2", "Merge PR 4?", item=1)
+    add(tmp_path, "result", "r10", "Deploy finished", item=10)
+    assert blocked(stop(tmp_path, last_assistant_message=reply)) == (missing and stop_reason(tmp_path, missing))
+
+
+def test_an_item_of_an_order_not_in_the_day_needs_the_marker_with_no_number(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "result", "r1", "Login PR is ready", item=1)
+    add(tmp_path, "result", "r2", "Deploy finished", item=2)
+    day(tmp_path, "# Day 2026-12-11\n## 1. Login page\n")
+    result = stop(tmp_path, last_assistant_message="🔳 1 Login page is ready, and so is the deploy.")
+    assert blocked(result) == stop_reason(tmp_path, "🔳")
+    assert ok(stop(tmp_path, last_assistant_message="🔳 1 Login page is ready, and so is 🔳 Deploy."))
 
 
 def test_an_empty_list_lets_the_stop_through(tmp_path):
@@ -1034,34 +1080,50 @@ def test_an_empty_list_lets_the_stop_through(tmp_path):
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_a_new_result_is_first_and_gone_after_the_reply_that_shows_it(tmp_path):
-    (tmp_path / "pilot.session").write_text(PILOT)
-    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", item=1)
-    (tmp_path / "r.md").write_text("1. **Told Juan when the deploy is done.**\n   It finished at 14:02,  with 3 warnings.\n")
-    add(tmp_path, "result", "r.md#1", "Deploy finished", item=2)
-    listed = the_list(tmp_path)
-    assert listed == f"🔳 2 Deploy: Deploy finished\n{REASON}\n\n🔳 1 Login page: {REASON}\nMerge PR 3?"
-    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
-    assert states(tmp_path) == {"d.md#1": "open", "r.md#1": "closed"}
-    assert the_list(tmp_path) == f"🔳 1 Login page: {REASON}\nMerge PR 3?"
-    assert items(tmp_path)["d.md#1"]["shown"] is True
-
-
-def test_a_result_already_pushed_closes_when_shown_with_remote_control_on(tmp_path):
+@pytest.mark.parametrize("remote", [True, False])
+def test_news_shown_on_a_wake_and_pushed_stays_until_a_typed_reply_names_it_and_is_then_in_the_rundown(tmp_path, remote):
     composed = pilot_outbox(tmp_path)
-    assert ok(answer(tmp_path, composed, SENT))
-    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
-    assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
-    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
-
-
-def test_a_held_result_closes_when_a_later_reply_shows_it_with_remote_control_off(tmp_path):
-    pilot_outbox(tmp_path)
+    news = f"🔳 2 Deploy: Login PR is ready\n{REASON}"
+    question = f"🔳 1 Login page: {REASON}\nMerge PR 3?"
     listed = the_list(tmp_path)
-    assert ok(stop(tmp_path, last_assistant_message=listed))
-    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    assert listed == f"{news}\n\n{question}"
+
+    def reply(text):
+        return stop(tmp_path, transcript_path=ON if remote else off(tmp_path), last_assistant_message=text)
+
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert ok(reply(listed))
+    assert all(item["shown"] for item in items(tmp_path).values())
     assert the_list(tmp_path) == listed
-    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=listed))
+    if remote:
+        assert ok(answer(tmp_path, composed, SENT))
+        assert the_list(tmp_path) == listed
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert ok(reply(IN_OTHER_WORDS))
+    assert the_list(tmp_path) == listed
+    assert ok(prompt(tmp_path, "how's it going?"))
+    assert ok(reply(IN_OTHER_WORDS))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+    assert the_list(tmp_path) == question
+    assert outbox(tmp_path, "rundown").stdout == (
+        f"{question}\n\n{news}\n\n🔳 3 Old table: not moving\n🔳 4 Backup: not moving\n"
+    )
+
+
+@pytest.mark.parametrize("then", ["pushed", "remote control off"])
+def test_unpushed_news_stays_after_a_typed_reply_with_remote_control_on_and_closes_on_a_later_one(tmp_path, then):
+    composed = pilot_outbox(tmp_path)
+    listed = the_list(tmp_path)
+    assert ok(prompt(tmp_path, "how's it going?"))
+    for _ in range(2):
+        assert ok(stop(tmp_path, last_assistant_message=IN_OTHER_WORDS))
+        assert all(item["shown"] for item in items(tmp_path).values())
+        assert the_list(tmp_path) == listed
+    if then == "pushed":
+        assert ok(answer(tmp_path, composed, SENT))
+        assert the_list(tmp_path) == listed
+    transcript_path = ON if then == "pushed" else off(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=transcript_path, last_assistant_message=IN_OTHER_WORDS))
     assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
 
 
@@ -1077,16 +1139,15 @@ def test_a_stop_that_was_already_blocked_passes_and_changes_nothing(tmp_path):
 def test_a_reply_corrected_after_a_block_marks_its_items_shown(tmp_path):
     pilot_outbox(tmp_path)
     assert ok(prompt(tmp_path, "what do you need from me?"))
-    assert blocked(stop(tmp_path, last_assistant_message="Done.")) == STOP_REASON + the_list(tmp_path)
-    assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message=the_list(tmp_path)))
+    assert blocked(stop(tmp_path, last_assistant_message="Done.")) == stop_reason(tmp_path, "🔳 2, 🔳 1")
+    assert not any(item["shown"] for item in items(tmp_path).values())
+    assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message=IN_OTHER_WORDS))
     assert all(item["shown"] for item in items(tmp_path).values())
-    assert ok(prompt(tmp_path, "and the login page?"))
-    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass."))
 
 
 def all_shown(folder):
-    """A pilot folder whose four open items, a result and three questions, were all shown: Remote
-    Control is on, so the result stays open. Returns the bytes of outbox.json."""
+    """A pilot folder whose four open items, a result and three questions, were all shown on a wake.
+    Returns the bytes of outbox.json."""
     pilot_outbox(folder)
     add(folder, "decision", "d.md#2", "Drop the old table?", item=3)
     add(folder, "decision", "d.md#3", "Rename the old table?", item=3)
@@ -1095,50 +1156,48 @@ def all_shown(folder):
     return (folder / "outbox.json").read_bytes()
 
 
-@pytest.mark.parametrize("reply", [
-    "Shorter:\n🔳 2 Deploy: Login PR is ready\n🔳 1 Login page: Merge PR 3?\n"
-    "🔳 3.a Old table: Drop the old table?\n🔳 3.b Old table: Rename the old table?",
-    "On 🔳 1 Login page: the tests pass.",
-    "🔳 3.a Old table is the one that loses data. Want more detail?",
-])
-def test_a_typed_turn_passes_with_the_head_of_an_open_item_when_all_were_shown(tmp_path, reply):
+def test_a_typed_turn_needs_every_item_also_when_all_were_shown(tmp_path):
     before = all_shown(tmp_path)
     assert ok(prompt(tmp_path, "repeat them shorter"))
-    assert ok(stop(tmp_path, last_assistant_message=reply))
+    for reply, missing in [
+        ("The questions are above.", "🔳 2, 🔳 1, 🔳 3.a, 🔳 3.b"),
+        ("On 🔳 1 Login page: the tests pass.", "🔳 2, 🔳 3.a, 🔳 3.b"),
+        ("🔳 2 Deploy: up\n🔳 1 Login page: merge?\n🔳 3.a Old table: drop?", "🔳 3.b"),
+    ]:
+        assert blocked(stop(tmp_path, last_assistant_message=reply)) == stop_reason(tmp_path, missing)
+    shorter = "🔳 2 Deploy: up\n🔳 1 Login page: merge?\n🔳 3.a Old table: drop?\n🔳 3.b Old table: rename?"
+    assert ok(stop(tmp_path, last_assistant_message=shorter))
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_a_typed_turn_whose_reply_names_no_open_item_is_blocked(tmp_path):
+def untyped_turns(folder):
+    """Makes the turn untyped in each way there is: a wake, and a turn.json missing or unreadable."""
+    assert ok(prompt(folder, TASK_PROMPT))
+    yield
+    (folder / "turn.json").unlink()
+    yield
+    for text in ("{not json", "[]", "{}"):
+        (folder / "turn.json").write_text(text)
+        yield
+
+
+def test_an_untyped_turn_with_nothing_new_passes_whatever_the_reply(tmp_path):
     before = all_shown(tmp_path)
-    assert ok(prompt(tmp_path, "what do you need from me?"))
-    result = stop(tmp_path, last_assistant_message="The questions are above.")
-    assert blocked(result) == STOP_REASON + the_list(tmp_path)
+    for _ in untyped_turns(tmp_path):
+        for reply in (None, "Nothing to report.", "On 🔳 1 Login page: the tests pass.", the_list(tmp_path)):
+            assert ok(stop(tmp_path, last_assistant_message=reply))
     assert (tmp_path / "outbox.json").read_bytes() == before
 
 
-def test_a_typed_turn_with_an_item_not_yet_shown_needs_the_whole_list(tmp_path):
+def test_an_untyped_turn_with_something_new_needs_every_item(tmp_path):
     all_shown(tmp_path)
     add(tmp_path, "decision", "d.md#4", "Keep the backup?", item=4)
-    assert ok(prompt(tmp_path, "tell me about the login page"))
-    listed = the_list(tmp_path)
-    assert blocked(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.")) == STOP_REASON + listed
+    for _ in untyped_turns(tmp_path):
+        result = stop(tmp_path, last_assistant_message="🔳 4 Backup: keep it?")
+        assert blocked(result) == stop_reason(tmp_path, "🔳 2, 🔳 1, 🔳 3.a, 🔳 3.b")
     assert items(tmp_path)["d.md#4"]["shown"] is False
-    assert ok(stop(tmp_path, last_assistant_message="On 🔳 1 Login page: the tests pass.\n\n" + listed))
+    assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
     assert items(tmp_path)["d.md#4"]["shown"] is True
-
-
-def test_an_untyped_turn_is_blocked_even_when_the_reply_names_an_open_item(tmp_path):
-    before = all_shown(tmp_path)
-    reason = STOP_REASON + the_list(tmp_path)
-    reply = "On 🔳 1 Login page: the tests pass."
-    assert ok(prompt(tmp_path, TASK_PROMPT))
-    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
-    (tmp_path / "turn.json").unlink()
-    assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
-    for text in ("{not json", "[]", "{}"):
-        (tmp_path / "turn.json").write_text(text)
-        assert blocked(stop(tmp_path, last_assistant_message=reply)) == reason
-    assert (tmp_path / "outbox.json").read_bytes() == before
 
 
 # prompt-check and display-check
@@ -1307,7 +1366,7 @@ def test_push_check_lets_other_tools_through(tmp_path):
 
 REMOTE_CONTROL_REFUSAL = (
     "Push refused: Remote Control is off, so send no push. "
-    "End your reply with exactly the output of outbox.py compose.\n"
+    "What is new goes in your reply.\n"
 )
 OFF_TRANSCRIPTS = {
     "url null": lambda folder: transcript(folder, None),
@@ -1400,8 +1459,8 @@ def test_a_result_whose_push_was_refused_stays_in_every_message_and_push_until_o
     assert push(tmp_path, composed).returncode == 2
     assert ok(push(tmp_path, retry))
     assert ok(answer(tmp_path, retry, SENT))
-    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
-    assert the_list(tmp_path) == f"🔳 1 Login page: {REASON}\nMerge PR 3?"
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    assert the_list(tmp_path) == f"{listed}\n\n🔳 1 Login page: {REASON}\nMerge PR 3?"
 
 
 # every hook outside the pilot session and on an error
@@ -1494,7 +1553,7 @@ LOGIN = f"🔳 1 Login page: {REASON}\nMerge PR 3 into main?"
 
 
 def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
-    """Steps 1 to 6 of 'Check it end to end': three orders (moving, paused, closed) and a decisions file
+    """The 'Check it end to end' steps: three orders (moving, paused, closed) and a decisions file
     with three ASK JUAN entries for order 2, one without a No: line. Remote Control is off throughout."""
     day(tmp_path, E2E_DAY)
     (tmp_path / "pilot.session").write_text(PILOT + "\n")
@@ -1509,12 +1568,12 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     add(tmp_path, "decision", "decisions.md#2", "Keep the old backups?", item=2)
     assert the_list(tmp_path) == DEPLOY_A + "\n\n" + DEPLOY_B
 
-    # 2. A typed reply without the list is blocked with both questions; with the list it passes.
+    # 2. A typed reply that leaves out a question is blocked naming it; one that names both passes.
     assert ok(prompt(tmp_path, "how's it going"))
-    reason = blocked(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait."))
-    assert reason == STOP_REASON + DEPLOY_A + "\n\n" + DEPLOY_B
-    listed = the_list(tmp_path)
-    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="Two questions wait.\n\n" + listed))
+    reason = blocked(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="🔳 2.a Deploy: ship it?"))
+    assert reason == stop_reason(tmp_path, "🔳 2.b")
+    both = "🔳 2.a Deploy: ship it? And 🔳 2.b Deploy: do the backups stay?"
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=both))
 
     # 3. A question for order 1 joins the list, first.
     add(tmp_path, "decision", "decisions.md#4", "Merge PR 3 into main?", item=1)
@@ -1526,7 +1585,8 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     result = outbox(tmp_path, "add", "--kind", "decision", "--item", "2", "--ref", "decisions.md#1", "--reason", REASON, "Deploy", "it?")
     assert (result.returncode, result.stderr) == (1, "already answered: yes\n")
 
-    # 5. An untyped turn with nothing new shows nothing; after a result, the last batch is the list.
+    # 5. An untyped turn with nothing new shows nothing; after a result, the last batch is the list, and
+    #    the result stays in it.
     assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=the_list(tmp_path)))
     assert ok(prompt(tmp_path, TASK_PROMPT))
     for final, index in [(False, 0), (False, 1), (True, 2)]:
@@ -1534,9 +1594,10 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     (tmp_path / "results.md").write_text("1. **Told Juan when the login page is up.**\n   It went up at 14:02.\n")
     add(tmp_path, "result", "results.md#1", "The login page is up", item=1)
     assert shown_as(display(tmp_path, final=False, index=0)) == ""
-    assert shown_as(display(tmp_path, final=True, index=1)) == (
-        f"🔳 1 Login page: The login page is up\n{REASON}\n\n" + LOGIN + "\n\n" + DEPLOY_B
-    )
+    listed = f"🔳 1 Login page: The login page is up\n{REASON}\n\n" + LOGIN + "\n\n" + DEPLOY_B
+    assert shown_as(display(tmp_path, final=True, index=1)) == listed
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=listed))
+    assert the_list(tmp_path) == listed
 
     # 6. rundown has every open item under its order, and the watcher reports no lost item.
     sessions(tmp_path, pilot_login_page="busy")
@@ -1553,3 +1614,16 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
         news, saved = watcher.items(str(tmp_path), saved, snapshot, datetime(2026, 12, 10, 15, 0))
         assert news == []
     assert saved == {"lost": {}, "closed_open": []}
+
+    # 7. A typed reply needs the news and the question of order 1; naming both takes the news off the list,
+    #    and the rundown has it once the question is answered.
+    assert ok(prompt(tmp_path, "and the login page?"))
+    once = "🔳 1 Login page is up. Merge it? 🔳 2.b Deploy: do the backups stay?"
+    reason = blocked(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=once))
+    assert reason == stop_reason(tmp_path, "🔳 1 (1 of 2)")
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message="🔳 1 Login page is up.\n" + once))
+    assert the_list(tmp_path) == LOGIN + "\n\n" + DEPLOY_B
+    assert outbox(tmp_path, "close", "1", "--answer", "yes").returncode == 0
+    assert outbox(tmp_path, "rundown").stdout == (
+        f"🔳 1 Login page: The login page is up\n{REASON}\n\n{DEPLOY_B}\n\n✅ 3 Old table: closed\n"
+    )
