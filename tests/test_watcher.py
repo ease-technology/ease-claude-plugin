@@ -715,3 +715,116 @@ def test_the_watcher_reports_an_unpushed_item_after_the_baseline_poll(setup):
     assert still_running(watcher)
     stop(watcher)
     assert inbox(setup) == []
+
+
+DONE = "## 1. Login page\n- [login] ws: build the login page\n  - [x] put the page live\n"
+NO_NEWS = "item 1. Login page has a finished line with no news saved: put the page live"
+SETTLED = {"finished": {"put the page live": None}}
+
+
+def news_item(minutes_ago, kind="result", name="Login page", state="open"):
+    return name, kind, state, {"at": stamp(UTC_NOW - timedelta(minutes=minutes_ago))}
+
+
+def two_polls(tmp_path, *before, between=()):
+    """The news of the two polls, a minute apart, that see DONE finished, and the state after them."""
+    finished = load_watcher().finished
+    first, state = finished(day_folder(tmp_path, DONE, before), {"finished": {}}, UTC_NOW)
+    second, state = finished(day_folder(tmp_path, DONE, [*before, *between]), state, UTC_NOW + timedelta(minutes=1))
+    return first, second, state
+
+
+def test_a_finished_line_with_no_news_is_reported_on_the_second_poll_once(tmp_path):
+    finished = load_watcher().finished
+    folder = day_folder(tmp_path, DONE.replace("[x]", "[ ]"))
+    assert finished(folder, {"finished": {}}, UTC_NOW) == ([], {"finished": {}})
+    folder = day_folder(tmp_path, DONE)
+    news, state = finished(folder, {"finished": {}}, UTC_NOW)
+    assert (news, state) == ([], {"finished": {"put the page live": stamp(UTC_NOW)}})
+    news, state = finished(folder, state, UTC_NOW + timedelta(minutes=1))
+    assert (news, state) == ([NO_NEWS], SETTLED)
+    assert finished(folder, state, UTC_NOW + timedelta(minutes=2)) == ([], SETTLED)
+
+
+@pytest.mark.parametrize("state", ["open", "closed"])
+def test_a_result_from_10_minutes_before_or_between_the_polls_prevents_the_news(tmp_path, state):
+    assert two_polls(tmp_path, news_item(9, state=state)) == ([], [], SETTLED)
+    assert two_polls(tmp_path, between=[news_item(-0.5, state=state)]) == ([], [], SETTLED)
+
+
+def test_the_second_poll_measures_from_the_first_one(tmp_path):
+    assert two_polls(tmp_path, between=[news_item(9.5)]) == ([], [], SETTLED)
+
+
+@pytest.mark.parametrize("item", [
+    news_item(11),
+    news_item(1, kind="decision"),
+    news_item(1, name="Deploy"),
+    ("Login page", "result", "open"),
+    ("Login page", "result", "open", {"at": "yesterday"}),
+])
+def test_an_old_result_a_question_or_another_orders_result_does_not_prevent_the_news(tmp_path, item):
+    assert two_polls(tmp_path, item) == ([], [NO_NEWS], SETTLED)
+
+
+def test_a_renumbered_or_renamed_order_is_not_finished_news(tmp_path):
+    finished = load_watcher().finished
+    for heading in ("## 4. Login page\n", "## 1. Sign in page\n"):
+        folder = day_folder(tmp_path, DONE.replace("## 1. Login page\n", heading))
+        for _ in range(2):
+            assert finished(folder, SETTLED, UTC_NOW) == ([], SETTLED)
+
+
+def test_lines_finished_before_the_first_poll_or_a_0_38_1_snapshot_are_not_news(tmp_path):
+    finished = load_watcher().finished
+    folder = day_folder(tmp_path, DONE)
+    old = {"sessions": {}, "entries": [], "stuck": [], "timers": {}, "unreadable": [], "lost": {},
+           "closed_open": [], "unpushed": {}}
+    for saved in (None, old):
+        assert finished(folder, saved, UTC_NOW) == ([], SETTLED)
+    assert finished(folder, SETTLED, UTC_NOW) == ([], SETTLED)
+
+
+def test_a_reopened_line_finished_again_is_new(tmp_path):
+    finished = load_watcher().finished
+    reopened = DONE.replace("[x]", "[ ]")
+    assert finished(day_folder(tmp_path, DONE + reopened), SETTLED, UTC_NOW) == ([], SETTLED)
+    news, state = finished(day_folder(tmp_path, reopened), SETTLED, UTC_NOW)
+    assert (news, state) == ([], {"finished": {}})
+    folder = day_folder(tmp_path, DONE)
+    news, state = finished(folder, state, UTC_NOW)
+    assert news == []
+    assert finished(folder, state, UTC_NOW) == ([NO_NEWS], SETTLED)
+
+
+def test_an_emptied_and_restored_orders_file_is_not_finished_news(tmp_path):
+    finished = load_watcher().finished
+    folder = day_folder(tmp_path, "")
+    assert finished(folder, SETTLED, UTC_NOW) == ([], SETTLED)
+    (folder / "orders.md").unlink()
+    assert finished(folder, SETTLED, UTC_NOW) == ([], SETTLED)
+    day_folder(tmp_path, DONE)
+    assert finished(folder, SETTLED, UTC_NOW) == ([], SETTLED)
+
+
+def test_an_unreadable_outbox_gives_no_finished_news_and_keeps_the_state(tmp_path):
+    finished = load_watcher().finished
+    folder = day_folder(tmp_path, DONE)
+    (folder / "outbox.json").write_text("{not json")
+    for state in ({"finished": {}}, {"finished": {"put the page live": stamp(UTC_NOW)}}):
+        assert finished(folder, state, UTC_NOW) == ([], state)
+
+
+def test_the_watcher_reports_a_finished_line_with_no_news_once_across_a_restart(setup):
+    setup.agents((WORKER, "pilot-login", "busy"))
+    setup.orders("## 1. Login page\n- [login] ws: build it\n  - [x] old line\n  - [ ] put the page live\n")
+    watcher = setup.baseline()
+    assert still_running(watcher)
+    setup.orders("## 1. Login page\n- [login] ws: build it\n  - [x] old line\n  - [x] put the page live\n")
+    assert finish(watcher) == NO_NEWS + "\n"
+    assert inbox(setup) == [NO_NEWS]
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
