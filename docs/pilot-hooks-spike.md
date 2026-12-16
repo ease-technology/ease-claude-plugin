@@ -151,6 +151,10 @@ A typed turn, for comparison:
   `"origin":{"kind":"human"}`. The hook input does not carry `origin`.
 - Each turn got a new `prompt_id`, and the `MessageDisplay` and `Stop` calls of a turn carried
   the same `prompt_id` as its `UserPromptSubmit`.
+- Checked on 2026-12-16 with Claude Code 2.1.349: `UserPromptSubmit` runs again for a
+  notification in the middle of a turn, with that turn's `prompt_id`, while one that arrives
+  after the turn ended gets a new `prompt_id`. A message typed during a background turn also
+  carries that turn's `prompt_id`.
 - The `Stop` hook of the turn that left the task running listed it:
   `"background_tasks":[{"id":"blsv0o6ro","type":"shell","status":"running","description":"Sleep 25 seconds then echo BG-DONE","command":"sleep 25; echo BG-DONE"}]`.
 
