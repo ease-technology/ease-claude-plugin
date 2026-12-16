@@ -22,7 +22,7 @@ When an item has several open questions they are lettered in the order added: th
 gives the first one `a` and takes `b`, and a later one takes the letter after the highest open one.
 A letter is stored on the item and never changes. A lone question has none.
 
-  add --kind decision|result --item <n> --ref <ref> --reason "<words>" <short line...>
+  add --kind decision|result --item <n> --ref <ref> --reason "<words>" [--not-covered <N>] <short line...>
                                            refuses an empty short line or one of 15 or more words, a
                                            missing or empty reason or one of 31 or more words, and an
                                            item number not in orders.md. For a question it also refuses
@@ -31,7 +31,13 @@ A letter is stored on the item and never changes. A lone question has none.
                                            with ASK JUAN, or lacks one of the four lines. A ref that
                                            was closed with an answer is refused with `already answered:
                                            <answer>`; any other ref already in the outbox changes
-                                           nothing
+                                           nothing. A question that passes all of this is still refused
+                                           while N, 0 when not given, is not the number of lines Juan
+                                           already said on the order, and those lines are printed:
+                                           its indented `- [ ] ` and `- [x] ` lines in orders.md, then
+                                           each of its answered questions with his answer. If they cover
+                                           the question, do not ask it; if they do not, add it again with
+                                           that number. A result never needs N
   compose                                  the list: the short line of every open item, or nothing
   show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
                                            and its open questions; <n>.<letter> is that question alone
@@ -129,6 +135,7 @@ STOP_REASON = "End your reply with exactly this list, word for word, and nothing
 NUMBERED = re.compile(r"\d+\. ")
 LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
 LABEL = re.compile(rf"({'|'.join(LABELS)}):\s*(.*)")
+CHECKLIST = re.compile(r"\s+- \[[ x]\] ")
 TARGET = re.compile(r"(\d+)(?:\.([a-z]))?")
 SLUG = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -202,11 +209,27 @@ def parts(text):
     return found
 
 
+def headings(text):
+    """Each order of watcher.day by its name, from the `## <n>. <name>` headings of orders.md. When two
+    headings share a name, the open one is used."""
+    return {order[1]: order for order in sorted(watcher.day(text), key=lambda order: not order[2])}
+
+
 def numbers(text):
-    """Each order's (number, closed, paused) by its name, from the `## <n>. <name>` headings of
-    orders.md. When two headings share a name, the open one is used."""
-    headings = sorted(watcher.day(text), key=lambda order: not order[2])
-    return {name: (number, closed, paused) for number, name, closed, _, paused in headings}
+    """Each order's (number, closed, paused) by its name."""
+    return {name: (number, closed, paused) for name, (number, _, closed, _, paused) in headings(text).items()}
+
+
+def said(state, orders_text, name):
+    """What Juan already said on the order with this name, one line each: its checklist lines in
+    orders.md, then its answered questions, each with his answer."""
+    checklist = [text for text in headings(orders_text)[name][3] if CHECKLIST.match(text)]
+    answered = [
+        f"{item['text']} His answer: {item['answer']}"
+        for item in state["items"]
+        if item.get("item") == name and item["kind"] == "decision" and item["state"] == "closed" and item.get("answer")
+    ]
+    return [" ".join(text.split()) for text in checklist + answered]
 
 
 def internal(text, orders_text):
@@ -497,6 +520,7 @@ def main():
     add_parser.add_argument("--item", required=True, type=int)
     add_parser.add_argument("--ref", required=True)
     add_parser.add_argument("--reason", default="")
+    add_parser.add_argument("--not-covered", type=int, default=0)
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
     commands.add_parser("show").add_argument("target", type=target)
@@ -577,6 +601,14 @@ def main():
             ]
             if missing:
                 print(f"outbox: the entry at {options.ref} lacks {', '.join(missing)}", file=sys.stderr)
+                return 1
+            earlier = said(state, orders_text, name)
+            if options.not_covered != len(earlier):
+                advice = (
+                    "outbox: if these cover it, do not ask; "
+                    f"if they do not, add it again with --not-covered {len(earlier)}"
+                )
+                print(*earlier, advice, sep="\n", file=sys.stderr)
                 return 1
             item.update(found)
             asked = questions(name)

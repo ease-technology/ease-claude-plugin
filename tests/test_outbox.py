@@ -65,13 +65,15 @@ def write_entry(folder, ref, text=ENTRY):
         file.write(text.format(n=number))
 
 
-def add(folder, kind, ref, text, item=1, reason=REASON):
+def add(folder, kind, ref, text, item=1, reason=REASON, options=()):
     """Adds an item; a question whose ref is `<file>#<n>` first gets a whole ASK JUAN entry there."""
     if not (folder / "orders.md").exists():
         day(folder)
     if kind == "decision" and "#" in ref and f"{ref.split('#')[1]}. " not in read(folder / ref.split("#")[0]):
         write_entry(folder, ref)
-    result = outbox(folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, "--reason", reason, *text.split())
+    result = outbox(
+        folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, "--reason", reason, *options, *text.split()
+    )
     assert result.returncode == 0, result.stderr
     return result
 
@@ -88,13 +90,14 @@ def states(folder):
     return {ref: item["state"] for ref, item in items(folder).items()}
 
 
-def refuse(folder, ref, *words, item=1, kind="decision", reason=REASON):
+def refuse(folder, ref, *words, item=1, kind="decision", reason=REASON, options=()):
     """A refused add: its exit code is 1 and outbox.json is byte-identical. A reason of None leaves
     --reason out. Returns stderr."""
     before = read(folder / "outbox.json")
     given = [] if reason is None else ["--reason", reason]
     result = outbox(
-        folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, *given, *(words or ["Merge", "PR", "3?"])
+        folder, "add", "--kind", kind, "--item", str(item), "--ref", ref, *given, *options,
+        *(words or ["Merge", "PR", "3?"]),
     )
     assert result.returncode == 1, result.stdout
     assert read(folder / "outbox.json") == before
@@ -163,6 +166,90 @@ def test_a_bare_letter_or_an_internal_name_in_a_reason_is_refused_for_a_question
     write_entry(tmp_path, "d.md#1")
     assert refuse(tmp_path, "d.md#1", reason=reason) == (
         f"outbox: {word!r} is a bare letter or an internal name; say it in plain words\n"
+    )
+
+
+SAID = (
+    "- [ ] works on stage and prod\n"
+    "- [x] no clicks from me\n"
+    "Keep the old login? His answer: no, drop it\n"
+    "outbox: if these cover it, do not ask; if they do not, add it again with --not-covered 3\n"
+)
+
+
+def said_day(folder):
+    """A day where Juan said two checklist lines and one answer on the login page, where another of its
+    questions closed with no answer and one is open, and where he also spoke about the deploy."""
+    day(folder)
+    add(folder, "decision", "old.md#1", "Keep the old login?")
+    assert outbox(folder, "close", "1", "--answer", "no,\n  drop it ").returncode == 0
+    add(folder, "decision", "old.md#2", "Rename the page?", options=["--not-covered", "1"])
+    assert outbox(folder, "close", "1").returncode == 0
+    add(folder, "decision", "old.md#3", "Test on a phone?", options=["--not-covered", "1"])
+    add(folder, "decision", "old.md#4", "Deploy at night?", item=2)
+    assert outbox(folder, "close", "2", "--answer", "yes").returncode == 0
+    day(
+        folder,
+        "# Day 2026-12-07\n"
+        "## 1. Login page\n"
+        "- [login-page] ease: build the login page\n"
+        "  - [ ] works on stage and prod\n"
+        "  a note that is no checklist line\n"
+        "  - [x]  no clicks  from me\n"
+        "## 2. Deploy\n- [deploy] ease: deploy it\n  - [ ] only at night\n"
+        "## 3. Old table\n",
+    )
+    write_entry(folder, "d.md#1")
+
+
+def test_a_question_is_refused_with_what_juan_already_said_on_its_order_until_the_number_is_right(tmp_path):
+    said_day(tmp_path)
+    assert refuse(tmp_path, "d.md#1") == SAID
+    for number in ("2", "4", "0", "-1"):
+        assert refuse(tmp_path, "d.md#1", options=["--not-covered", number]) == SAID
+    assert add(tmp_path, "decision", "d.md#1", "Merge PR 3?", options=["--not-covered", "3"]).stdout == "added\n"
+    item = items(tmp_path)["d.md#1"]
+    assert item.pop("at").endswith("+00:00")
+    assert item == {
+        "ref": "d.md#1", "kind": "decision", "item": "Login page", "text": "Merge PR 3?", "reason": REASON, "state": "open",
+        **PARTS, "letter": "b", "pushed": False, "shown": False,
+    }
+
+
+def test_news_and_a_question_on_an_order_with_nothing_said_need_no_number(tmp_path):
+    said_day(tmp_path)
+    assert add(tmp_path, "result", "r1", "Login PR is ready").stdout == "added\n"
+    assert add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3).stdout == "added\n"
+
+
+def test_a_number_on_an_order_with_nothing_said_is_refused(tmp_path):
+    said_day(tmp_path)
+    assert refuse(tmp_path, "d.md#1", item=3, options=["--not-covered", "2"]) == (
+        "outbox: if these cover it, do not ask; if they do not, add it again with --not-covered 0\n"
+    )
+
+
+def test_every_other_check_is_reported_before_what_juan_already_said(tmp_path):
+    said_day(tmp_path)
+    (tmp_path / "bad.md").write_text("1. **Merged PR 3.** Why.\n" + ENTRY.format(n=2).replace("   No: it stays on the branch.\n", ""))
+    assert refuse(tmp_path, "d.md#1", *["word"] * 15) == "outbox: item has 15 words; the limit is 14\n"
+    assert refuse(tmp_path, "d.md#1", reason="") == "outbox: reason has 0 words; the limit is 30\n"
+    assert refuse(tmp_path, "d.md#1", "Pick", "B?").startswith("outbox: 'B?' is a bare letter")
+    assert refuse(tmp_path, "d.md#9") == "outbox: the entry at d.md#9 cannot be read\n"
+    assert refuse(tmp_path, "bad.md#1") == "outbox: the entry at bad.md#1 does not start with ASK JUAN\n"
+    assert refuse(tmp_path, "bad.md#2") == "outbox: the entry at bad.md#2 lacks No:\n"
+    assert refuse(tmp_path, "old.md#1") == "already answered: no,\n  drop it \n"
+    assert add(tmp_path, "decision", "old.md#3", "Test on a phone?").stdout == "already in the outbox\n"
+
+
+@pytest.mark.parametrize("open_first", [True, False])
+def test_the_open_heading_gives_the_checklist_when_two_share_a_name(tmp_path, open_first):
+    headings = ["## 1. Login page\n  - [ ] works on stage\n", "## 2. Login page (closed)\n  - [x] blue button\n  - [x] no popup\n"]
+    day(tmp_path, "# Day 2026-12-07\n" + "".join(headings if open_first else headings[::-1]))
+    write_entry(tmp_path, "d.md#1")
+    assert refuse(tmp_path, "d.md#1") == (
+        "- [ ] works on stage\n"
+        "outbox: if these cover it, do not ask; if they do not, add it again with --not-covered 1\n"
     )
 
 
