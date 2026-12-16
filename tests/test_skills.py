@@ -299,6 +299,7 @@ def test_pilot_skill_talks_to_juan_by_name_and_reason():
         "marks the news and questions the push held as pushed, and never closes them",
         "It already holds the list, so never repeat the list after it.",
         "If his yes covers the step, do not ask",
+        "except that you close nothing: this entry was never added",
         "An earlier yes covers an entry only when Juan's own words plainly name that step, and you log those words in `decisions.md`; when there is any doubt, ask.",
         "add it again with `--not-covered <N>`",
         "when two entries only make sense together, add only the first, with its reason and question worded to cover both, and log in `decisions.md` which entries it covers",
