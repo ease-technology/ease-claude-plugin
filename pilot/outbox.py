@@ -93,7 +93,9 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     compares words. A marker must appear at least as many times as there are open items with it,
     because news and a question of one order share theirs; `🔳 1` is not found in `🔳 10` or `🔳 1.a`,
     nor the `🔳` of an order not in orders.md in `🔳 1`. typed is read from <dir>/turn.json; a missing
-    or unreadable file counts as untyped. The first of these rules that holds decides:
+    or unreadable file counts as untyped. Before any rule, also with no open item, a prompt_id that
+    differs from the stored one stores a typed turn, as in display-check. The first of these rules
+    that holds decides:
       1. No item is open: it passes.
       2. The turn is not typed and no open item has shown false: it passes.
       3. Every marker appears often enough: it passes and every open item is marked shown. On a typed
@@ -107,9 +109,13 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
     list this turn last showed, starts empty. An untyped prompt with the same prompt_id as a stored
-    typed turn is a notification landing in the middle of it, and leaves the file as it is. It never
+    typed turn is a notification landing in the middle of it, and leaves the file as it is. It does
+    not run for a turn a `!` command starts; display-check and stop-check store that one. It never
     blocks.
-  - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
+  - display-check first compares its prompt_id with the stored one. When both are non-empty and
+    differ, a `!` command of Juan started the turn, and it stores that turn in turn.json as typed,
+    with the new prompt_id and an empty displayed. It returns no replacement on a typed turn, nor
+    when it cannot read turn.json. On an untyped turn it replaces every batch
     with nothing, except a final batch that comes while an open item has shown false and compose
     differs from displayed: that batch is replaced by exactly the output of compose, which is stored
     as displayed. final ends each message, not the turn, so a list that grew since an earlier
@@ -437,18 +443,29 @@ def remote_control_on(path):
     return isinstance(url, str) and url.startswith(SESSION_LINK)
 
 
+def current_turn(folder, hook):
+    """The turn of turn.json. When the hook runs with another prompt_id, the turn started with no
+    UserPromptSubmit, after a `!` command, so it is stored and returned as a new turn Juan typed."""
+    with open(os.path.join(folder, "turn.json")) as file:
+        turn = json.load(file)
+    prompt_id = hook.get("prompt_id")
+    if prompt_id and turn.get("prompt_id") and prompt_id != turn["prompt_id"]:
+        turn = {"typed": True, "prompt_id": prompt_id, "displayed": ""}
+        write(folder, "turn.json", turn)
+    return turn
+
+
 def stop_check(folder, hook):
+    try:
+        typed = current_turn(folder, hook)["typed"] is True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        typed = False
     state = load(folder)
     orders_text = orders(folder)
     by_name = numbers(orders_text)
     items = open_items(state, by_name)
     if not items:
         return 0
-    try:
-        with open(os.path.join(folder, "turn.json")) as file:
-            typed = json.load(file)["typed"] is True
-    except (OSError, ValueError, TypeError, KeyError):
-        typed = False
     if not typed and all(item.get("shown") for item in items):
         return 0
     short = missing(items, by_name, hook.get("last_assistant_message") or "")
@@ -484,8 +501,7 @@ def prompt_check(folder, hook):
 
 
 def display_check(folder, hook):
-    with open(os.path.join(folder, "turn.json")) as file:
-        turn = json.load(file)
+    turn = current_turn(folder, hook)
     if turn["typed"]:
         return 0
     state = load(folder)

@@ -924,8 +924,11 @@ def answer(folder, message, response, session_id=PILOT):
     return hook(folder, "push-result", payload)
 
 
-def stop(folder, session_id=PILOT, stop_hook_active=False, transcript_path=ON, last_assistant_message=None):
+def stop(folder, session_id=PILOT, stop_hook_active=False, transcript_path=ON, last_assistant_message=None,
+         prompt_id=None):
     payload = {"session_id": session_id, "hook_event_name": "Stop", "stop_hook_active": stop_hook_active}
+    if prompt_id is not None:
+        payload["prompt_id"] = prompt_id
     if last_assistant_message is not None:
         payload["last_assistant_message"] = last_assistant_message
     return hook(folder, "stop-check", with_transcript(folder, payload, transcript_path))
@@ -944,9 +947,11 @@ def prompt(folder, text, session_id=PILOT, prompt_id=None):
     return hook(folder, "prompt-check", payload)
 
 
-def display(folder, final=True, index=0, delta="Checked the workers.", session_id=PILOT):
+def display(folder, final=True, index=0, delta="Checked the workers.", session_id=PILOT, prompt_id=None):
     payload = {"session_id": session_id, "hook_event_name": "MessageDisplay", "turn_id": "t1", "message_id": "m1",
                "index": index, "final": final, "delta": delta}
+    if prompt_id is not None:
+        payload["prompt_id"] = prompt_id
     return hook(folder, "display-check", payload)
 
 
@@ -1322,6 +1327,81 @@ def test_a_notification_with_no_usable_stored_turn_is_an_untyped_turn(tmp_path, 
     assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
     assert turn(tmp_path)["typed"] is False
     assert turn(tmp_path)["prompt_id"] == "p1"
+
+
+# A `!` command starts a turn with no UserPromptSubmit: display-check and stop-check are the first
+# hooks that see its prompt_id.
+
+
+TYPED_P2 = {"typed": True, "prompt_id": "p2", "displayed": ""}
+
+
+def test_the_reply_after_a_bang_command_shows_whole_and_a_notification_in_it_leaves_it_typed(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert shown_as(display(tmp_path, prompt_id="p1")) == the_list(tmp_path)
+    for final in (False, True):
+        assert shown_as(display(tmp_path, final=final, prompt_id="p2")) is None
+        assert turn(tmp_path) == TYPED_P2
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p2"))
+    assert turn(tmp_path) == TYPED_P2
+    assert shown_as(display(tmp_path, prompt_id="p2")) is None
+
+
+def test_stop_check_alone_stores_the_turn_after_a_bang_command_as_typed(tmp_path):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id="p1"))
+    result = stop(tmp_path, last_assistant_message="Done.", prompt_id="p2")
+    assert blocked(result) == stop_reason(tmp_path, "🔳 2, 🔳 1, 🔳 3.a, 🔳 3.b")
+    assert turn(tmp_path) == TYPED_P2
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_stop_check_stores_the_turn_after_a_bang_command_also_with_nothing_open(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id="p2"))
+    assert turn(tmp_path) == TYPED_P2
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p2"))
+    assert turn(tmp_path) == TYPED_P2
+
+
+def test_a_reply_after_a_bang_command_closes_the_news_it_names(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p1"))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p2"))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+@pytest.mark.parametrize("stored, hook_id", [
+    ({"prompt_id": "p1"}, "p1"),
+    ({"prompt_id": "p1"}, None),
+    ({"prompt_id": "p1"}, ""),
+    ({"prompt_id": None}, "p2"),
+    ({"prompt_id": ""}, "p2"),
+    ({}, "p2"),
+], ids=["same", "hook has none", "hook's is empty", "stored is null", "stored is empty", "stored has none"])
+def test_the_same_or_an_absent_prompt_id_leaves_the_stored_turn_as_it_is(tmp_path, stored, hook_id):
+    all_shown(tmp_path)
+    stored = {"typed": False, **stored, "displayed": ""}
+    (tmp_path / "turn.json").write_text(json.dumps(stored))
+    assert shown_as(display(tmp_path, prompt_id=hook_id)) == ""
+    assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id=hook_id))
+    assert turn(tmp_path) == stored
+
+
+@pytest.mark.parametrize("text", [None, "{not json", "[]"], ids=["missing", "not json", "not an object"])
+def test_an_unreadable_turn_is_not_replaced_when_a_hook_has_a_prompt_id(tmp_path, text):
+    all_shown(tmp_path)
+    path = tmp_path / "turn.json"
+    if text is not None:
+        path.write_text(text)
+    assert shown_as(display(tmp_path, prompt_id="p2")) is None
+    assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id="p2"))
+    assert (path.read_text() if path.exists() else None) == text
 
 
 # push-check and push-result
