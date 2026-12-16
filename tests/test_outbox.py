@@ -1,6 +1,7 @@
 import importlib.util
 import itertools
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1707,3 +1708,256 @@ def test_the_tickets_end_to_end_check_with_remote_control_off(tmp_path):
     assert outbox(tmp_path, "rundown").stdout == (
         f"🔳 1 Login page: The login page is up\n{REASON}\n\n{DEPLOY_B}\n\n✅ 3 Old table: closed\n"
     )
+
+
+# replays: one test per past failure, each named after it
+
+
+def test_replay_nothing_to_report_wakes(tmp_path):
+    before = all_shown(tmp_path)
+    for text in (TASK_PROMPT, "/loop ease pilot backstop tick: run the pilot's wake steps"):
+        assert ok(prompt(tmp_path, text, prompt_id="p1"))
+        for final, index in [(False, 0), (False, 1), (True, 2)]:
+            assert shown_as(display(tmp_path, final=final, index=index, delta="Nothing to report.", prompt_id="p1")) == ""
+        assert ok(stop(tmp_path, last_assistant_message="Nothing to report.", prompt_id="p1"))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+SEVEN = [
+    (2, "2.a Garden shop checkout", "The checkout now takes gift cards, and all 60 tests pass. A card with a zero balance still shows a blank line.",
+     "Put it on staging with the blank line?"),
+    (2, "2.b Garden shop checkout", "Orders above 500 euros stop at the last step, because our payment plan has a limit. A larger plan costs 20 euros more.",
+     "Can I move to the larger plan today?"),
+    (3, "3.a Recipe site", "Visitors can search by ingredient on staging. The live site keeps the old search, which finds recipes by their title only.",
+     "Replace the old search this afternoon?"),
+    (3, "3.b Recipe site", "The server has room for about two more weeks of photos. Half of the space holds photos that no recipe uses.",
+     "Can I delete the photos that no recipe uses?"),
+    (3, "3.c Recipe site", "Two readers wrote that the print page cuts the last step. A smaller font fixes it, and long recipes then take two pages.",
+     "Is a second page fine for long recipes?"),
+    (5, "5.a Library loan report", "It counts the books that came back late. The numbers match the paper list for May, and June is not checked.",
+     "Is one month enough to share it with the library?"),
+    (5, "5.b Library loan report", "The report takes four minutes to open, because it reads every loan since 2010. The library only looks at this year.",
+     "May I leave out the loans from before 2020?"),
+]
+
+
+def test_replay_walls_of_text(tmp_path):
+    day(
+        tmp_path,
+        "# Day 2026-12-08\n## 1. Login page\n## 2. Garden shop checkout\n## 3. Recipe site\n## 4. Backup\n"
+        "## 5. Library loan report\n",
+    )
+    for number, (item, _, reason, question) in enumerate(SEVEN, 1):
+        add(tmp_path, "decision", f"d.md#{number}", question, item=item, reason=reason)
+    listed = outbox(tmp_path, "compose").stdout
+    assert listed == "\n\n".join(f"🔳 {head}: {reason}\n{question}" for _, head, reason, question in SEVEN) + "\n"
+    assert len(listed.split()) <= 260
+    assert not re.search(r"\b(What|Found|Yes|No|Run):", listed)
+
+
+def test_replay_a_question_with_no_context(tmp_path):
+    day(tmp_path)
+    write_entry(tmp_path, "d.md#1")
+    assert refuse(tmp_path, "d.md#1", reason=None) == "outbox: reason has 0 words; the limit is 30\n"
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?")
+    assert the_list(tmp_path) == f"🔳 1 Login page: {REASON}\nMerge PR 3?"
+
+
+def test_replay_the_question_above(tmp_path):
+    (tmp_path / "pilot.session").write_text(PILOT)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?")
+    assert ok(prompt(tmp_path, TASK_PROMPT))
+    assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
+    assert ok(prompt(tmp_path, "what do you need from me?"))
+    reason = blocked(stop(tmp_path, last_assistant_message="Only your answer to the question above."))
+    assert reason.startswith("Missing from your reply: 🔳 1. ")
+    assert reason.endswith(f"\n🔳 1 Login page: {REASON}\nMerge PR 3?")
+
+
+def test_replay_make_them_shorter(tmp_path):
+    all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "make them shorter"))
+    shorter = "🔳 2 Deploy: PR is up\n🔳 1 Login page: merge?\n🔳 3.a Old table: drop?\n🔳 3.b Old table: rename?"
+    assert ok(stop(tmp_path, last_assistant_message=shorter))
+
+
+def test_replay_the_loop(tmp_path):
+    before = all_shown(tmp_path)
+    assert ok(prompt(tmp_path, "make them shorter"))
+    one_left_out = "🔳 2 Deploy: PR is up\n🔳 1 Login page: merge?\n🔳 3.a Old table: drop?"
+    assert blocked(stop(tmp_path, last_assistant_message=one_left_out)) == stop_reason(tmp_path, "🔳 3.b")
+    assert ok(stop(tmp_path, stop_hook_active=True, last_assistant_message=one_left_out))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+
+
+def test_replay_why_a_gemini_key(tmp_path):
+    """The reason was said once, and every later list had the question alone."""
+    (tmp_path / "pilot.session").write_text(PILOT)
+    reason = "The sign-in page shows no map, because our map account ended in May. A trial key is free for a week."
+    add(tmp_path, "decision", "d.md#1", "Can I make a trial key?", reason=reason)
+    asked = f" Login page: {reason}\nCan I make a trial key?"
+    assert the_list(tmp_path) == "🔳 1" + asked
+    for text in (TASK_PROMPT, "how's it going?"):
+        assert ok(prompt(tmp_path, text))
+        assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
+        assert items(tmp_path)["d.md#1"]["shown"] is True
+        assert the_list(tmp_path) == "🔳 1" + asked
+    add(tmp_path, "result", "r1", "Login PR is ready", item=1)
+    add(tmp_path, "decision", "d.md#2", "Drop the old table?", item=3)
+    assert "🔳 1" + asked in the_list(tmp_path).split("\n\n")
+    add(tmp_path, "decision", "d.md#3", "Merge PR 3?", item=1)
+    assert "🔳 1.a" + asked in the_list(tmp_path).split("\n\n")
+
+
+def test_replay_live_news_missed(tmp_path):
+    """News came on a wake, was said once, and the next list no longer had it."""
+    orders_text = (
+        "# Day 2026-12-07\n## 1. Login page\n  - [ ] put the page live\n## 2. Deploy\n  - [ ] move the server\n"
+    )
+    day(tmp_path, orders_text)
+    (tmp_path / "pilot.session").write_text(PILOT)
+    off_transcript = off(tmp_path)
+    news = "🔳 1 Login page: The login page is live\nClients can sign in with the new page now."
+
+    def wake():
+        """A wake whose reply is the list. Returns what it showed."""
+        assert ok(prompt(tmp_path, TASK_PROMPT))
+        shown = shown_as(display(tmp_path))
+        assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=shown))
+        return shown
+
+    add(tmp_path, "result", "r1", "The login page is live", reason="Clients can sign in with the new page now.")
+    assert wake() == news
+    add(tmp_path, "decision", "d.md#1", "Deploy at night?", item=2, options=["--not-covered", "1"])
+    question = f"🔳 2 Deploy: {REASON}\nDeploy at night?"
+    assert wake() == f"{news}\n\n{question}"
+    assert ok(prompt(tmp_path, "how's it going?"))
+    reply = "🔳 1 Login page went live today. 🔳 2 Deploy: is tonight fine?"
+    assert ok(stop(tmp_path, transcript_path=off_transcript, last_assistant_message=reply))
+    assert the_list(tmp_path) == question
+    assert outbox(tmp_path, "rundown").stdout == f"{news}\n\n{question}\n"
+
+    # Both lines finish, and only the one of the first order, now closed, has its news saved. The real
+    # watcher, with no workspace to read, reports the other.
+    (tmp_path / "workspaces.json").write_text('{"workspaces": []}')
+    (tmp_path / "watcher-state.json").write_text('{"sessions": {}, "finished": {}}')
+    day(tmp_path, orders_text.replace("[ ]", "[x]").replace("Login page\n", "Login page (closed)\n"))
+    watched = subprocess.run(
+        [sys.executable, str(OUTBOX.parent / "watcher.py"), "--dir", str(tmp_path), "--interval", "0.05"],
+        env={**os.environ, "CLAUDE_CODE_SESSION_ID": PILOT}, capture_output=True, text=True, timeout=30,
+    )
+    line = "item 2. Deploy has a finished line with no news saved: move the server\n"
+    assert (watched.returncode, watched.stdout, watched.stderr) == (0, line, "")
+    assert (tmp_path / "inbox.txt").read_text() == line
+
+
+def test_replay_asked_again(tmp_path):
+    """Juan had said yes, and the same step came back under a new entry."""
+    day(tmp_path, DAY.replace("build the login page\n", "build the login page\n  - [x] publish it once the tests pass\n"))
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?", options=["--not-covered", "1"])
+    assert outbox(tmp_path, "close", "1", "--answer", "yes, and release it").returncode == 0
+    write_entry(tmp_path, "d.md#2")
+    assert refuse(tmp_path, "d.md#2", "Release", "PR", "3?") == (
+        "- [x] publish it once the tests pass\n"
+        "Merge PR 3? His answer: yes, and release it\n"
+        "outbox: if these cover it, do not ask; if they do not, add it again with --not-covered 2\n"
+    )
+
+
+def test_replay_hidden_reply_mid_turn(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(prompt(tmp_path, "how's it going?", prompt_id="p1"))
+    assert shown_as(display(tmp_path, final=False, prompt_id="p1")) is None
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    for final, index in [(False, 1), (True, 2)]:
+        assert shown_as(display(tmp_path, final=final, index=index, prompt_id="p1")) is None
+
+
+def test_replay_hidden_reply_after_a_bang_command(tmp_path):
+    all_shown(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    assert shown_as(display(tmp_path, prompt_id="p1")) == ""
+    # `!` runs no prompt-check: the next hook is display-check, with a new prompt_id
+    for final, index in [(False, 0), (True, 1)]:
+        assert shown_as(display(tmp_path, final=final, index=index, prompt_id="p2")) is None
+
+
+def test_replay_waiting_on_you(tmp_path):
+    day(tmp_path, RUNDOWN_DAY)
+    add(tmp_path, "decision", "d.md#1", "Merge PR 3?")
+    rundown = outbox(tmp_path, "rundown").stdout
+    assert rundown == f"🔳 1 Login page: {REASON}\nMerge PR 3?\n\n" + "\n".join(RUNDOWN_STATES[1:]) + "\n"
+    assert "waiting on you" not in rundown.lower()
+
+
+# what 0.38.1 saved
+
+
+def test_an_outbox_and_a_turn_saved_by_0_38_1_work_in_every_command_and_hook(tmp_path):
+    day(tmp_path)
+    (tmp_path / "pilot.session").write_text(PILOT)
+    shown = {"at": "2026-12-06T09:00:00+00:00", "pushed": True, "shown": True}
+    new = {"at": "2026-12-07T09:00:00+00:00", "pushed": False, "shown": False}
+    saved = [
+        {"ref": "d.md#1", "kind": "decision", "item": "Login page", "text": "Merge PR 3?", "state": "open", **PARTS,
+         **shown, "letter": "a"},
+        {"ref": "d.md#2", "kind": "decision", "item": "Login page", "text": "Rename the page?", "state": "open", **PARTS,
+         "letter": "b", **new},
+        {"ref": "d.md#3", "kind": "decision", "item": "Old table", "text": "Drop the old table?", "state": "closed", **PARTS,
+         **shown, "answer": "yes, drop it"},
+        {"ref": "d.md#4", "kind": "result", "item": "Deploy", "text": "Deploy finished", "state": "open",
+         "entry": "**Told Juan when the deploy is done.**\n   It finished at 14:02.", **new},
+        {"ref": "r5", "kind": "result", "item": "Backup", "text": "Backup finished", "state": "closed", **shown},
+    ]
+    sent = [{"at": "2026-12-06T09:01:00+00:00", "text": "1 need you\n🔳 1 Login page: Merge PR 3?"}]
+    (tmp_path / "outbox.json").write_text(json.dumps({"items": saved, "sent": sent}, indent=2))
+    (tmp_path / "turn.json").write_text('{"typed": false, "displayed": ""}')
+    before = (tmp_path / "outbox.json").read_bytes()
+
+    def printed(*args):
+        result = outbox(tmp_path, *args)
+        assert (result.returncode, result.stderr) == (0, "")
+        return result.stdout
+
+    listed = "🔳 2 Deploy: Deploy finished\n\n🔳 1.a Login page: Merge PR 3?\n\n🔳 1.b Login page: Rename the page?"
+    assert printed("compose") == listed + "\n"
+    assert printed("list") == (
+        "🔳 2 Deploy: Deploy finished [result] d.md#4 (open)\n🔳 1.a Login page: Merge PR 3? [decision] d.md#1 (open)\n"
+        "🔳 1.b Login page: Rename the page? [decision] d.md#2 (open)\n"
+    )
+    assert printed("show", "1") == f"🔳 1.a Login page\n{BLOCK}\n🔳 1.b Login page\n{BLOCK}"
+    assert printed("show", "2") == (
+        "🔳 2 Deploy: Deploy finished\n**Told Juan when the deploy is done.**\n   It finished at 14:02.\n"
+    )
+    assert printed("rundown") == (
+        "🔳 1.a Login page: Merge PR 3?\n\n🔳 1.b Login page: Rename the page?\n\n"
+        "🔳 2 Deploy: Deploy finished\n🔳 3 Old table: not moving\n🔳 4 Backup: Backup finished\n"
+    )
+
+    # A wake: a hook hides its errors, so each one is checked by what it returns.
+    assert shown_as(display(tmp_path, prompt_id="p2")) == listed
+    assert turn(tmp_path) == {"typed": False, "displayed": listed}
+    result = stop(tmp_path, last_assistant_message="Done.", prompt_id="p2")
+    assert blocked(result) == stop_reason(tmp_path, "🔳 2, 🔳 1.a, 🔳 1.b")
+    message = "3 need you\n" + listed.replace("\n\n", "\n")
+    assert push(tmp_path, "anything").stderr == f"Push refused: send exactly the composed push:\n{message}\n"
+    assert ok(push(tmp_path, message))
+    assert (tmp_path / "outbox.json").read_bytes() == before
+    assert ok(answer(tmp_path, message, SENT))
+    assert all(item["pushed"] for item in items(tmp_path).values())
+    assert ok(stop(tmp_path, last_assistant_message=listed, prompt_id="p2"))
+    assert all(item["shown"] for item in items(tmp_path).values())
+    assert printed("compose") == listed + "\n"
+
+    # His answer, and a typed turn that closes the news.
+    assert printed("close", "1.a", "--answer", "yes") == ""
+    (tmp_path / "turn.json").write_text('{"typed": true, "displayed": ""}')
+    assert shown_as(display(tmp_path, prompt_id="p3")) is None
+    reply = "🔳 2 Deploy is done. 🔳 1.b Login page: rename it?"
+    assert ok(stop(tmp_path, last_assistant_message=reply, prompt_id="p3"))
+    assert printed("compose") == "🔳 1.b Login page: Rename the page?\n"
+    assert printed("rundown") == (
+        "🔳 1.b Login page: Rename the page?\n🔳 2 Deploy: Deploy finished\n🔳 3 Old table: not moving\n"
+        "🔳 4 Backup: Backup finished\n"
+    )
+    assert not any("reason" in item for item in items(tmp_path).values())
