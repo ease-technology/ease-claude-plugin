@@ -1,8 +1,13 @@
 """Every skill's SKILL.md has frontmatter the plugin loader can read."""
 import pathlib
 import re
+import shlex
+
+from pilot import outbox
 
 SKILLS = pathlib.Path(__file__).parent.parent / "skills"
+INSTRUCTIONS = SKILLS.parent / "pilot" / "instructions.md"
+README = SKILLS.parent / "README.md"
 GUARD_HOOK = (
     'command: python3 "${CLAUDE_PLUGIN_ROOT}/pilot/guard.py" --config ~/ease/.ease-context/pilot/workspaces.json'
     " --allow-pilot-commands"
@@ -132,7 +137,7 @@ def test_pilot_skill_names_its_rules():
         "Press ← or type /bg in that window, then tell me again.",
         "with the session's name and id",
         "## Talking to Juan",
-        "at most 3 short lines",
+        "How long is your judgment: keep it short and plain.",
         "A wake that finds nothing new sends nothing",
         "2. Re-read `~/ease/.ease-context/pilot/instructions.md` and follow it. Every wake re-reads it",
         "If it exists without `instructions.md`, copy `<skill base dir>/../../pilot/instructions.md` into it.",
@@ -149,10 +154,10 @@ def test_pilot_skill_names_its_rules():
         "`close <n>` alone is refused, naming the letters, when the item has several open questions.",
         "Tell me when <X> is done",
         "outbox.py add --kind result",
-        "On a turn Juan typed, when nothing in the list is new, you may answer with the questions in short or about one question, naming each question by its marker and order name, like `🔳 3 Login page`. Any other reply ends with the whole list, exactly the output of `outbox.py compose` when the list is not empty, copied word for word with nothing after it. The pilot never writes that the questions are above.",
+        "The reply still names every open question and all the news, each by its marker and order name, like `🔳 3 Login page`.",
         "A new question joins the list and is never asked alone",
         "there is no one-message-at-a-time rule",
-        "while Remote Control is on, a result stays in the list until a push that held it was sent",
+        "News stays until a reply to a message Juan typed has shown it, and, while Remote Control is on, until it was pushed too.",
         "whether they are true, clear and enough to decide is the job of whoever writes the entry",
         "`🔳 <n>` for an open order",
         "`✅ <n>` for a closed one",
@@ -160,10 +165,10 @@ def test_pilot_skill_names_its_rules():
         "Never start a line with digits and a dot",
         "On a turn Juan did not type, `display-check` hides everything you write",
         "fires one push at the end of the wake",
-        "12. End your reply with exactly the output of `outbox.py compose` when it prints anything, except on a turn Juan typed with nothing new in the list, where the short answer of **The list** in [Talking to Juan](#talking-to-juan) is allowed.",
+        "12. Reply as [Talking to Juan](#talking-to-juan) says. On a turn Juan typed, answer him and name every open question and all the news. On any other turn, write the output of `outbox.py compose` when a question or result is new, and nothing when none is.",
         'run `outbox.py remote-control ~/.claude-ease "$CLAUDE_CODE_SESSION_ID"`',
         "On `on`, send one PushNotification whose message is the push text",
-        "On `off`, send no PushNotification: the list at the end of the reply is all.",
+        "On `off`, send no PushNotification: your reply is all.",
         "on an unpushed-item news line from the watcher, which means the last push was not sent: push again",
         "refuses every PushNotification while Remote Control is off",
         "records the push as sent only when the tool answered that it sent it",
@@ -273,6 +278,114 @@ def test_pilot_skill_names_its_rules():
         assert term in text, term
 
 
+def test_pilot_skill_talks_to_juan_by_name_and_reason():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    talking = text[text.index("## Talking to Juan") : text.index("## Your own handoff")]
+    for term in (
+        "Answer him first, in your own words.",
+        "Tell the one being discussed any way that helps, and normally copy the others from `outbox.py compose`.",
+        "If he asks for shorter, make it shorter.",
+        "never point at an older message, and never name a question without its reason",
+        "With something new, the reply is the output of `outbox.py compose`, and nothing else.",
+        "A question is its reason, then the question. News is what happened, then what it means for Juan.",
+        "A wake that shows it or a push that holds it never closes it. After that, `outbox.py rundown` shows it.",
+        "The reason has at most 30 words, and the short line at most 14.",
+        "what Juan needs to decide, and what is already live or done when that could be confused",
+    ):
+        assert term in talking, term
+    for term in (
+        "This hook does not run for a turn that a `!` command of Juan's starts",
+        "looks in your reply for the marker of every open question and result, and never compares words",
+        "It already blocked this turn once: it passes and changes nothing.",
+        "marks the news and questions the push held as pushed, and never closes them",
+        "It already holds the list, so never repeat the list after it.",
+        "If his yes covers the step, do not ask",
+        "except that you close nothing: this entry was never added",
+        "An earlier yes covers an entry only when Juan's own words plainly name that step, and you log those words in `decisions.md`; when there is any doubt, ask.",
+        "add it again with `--not-covered <N>`",
+        "when two entries only make sense together, add only the first, with its reason and question worded to cover both, and log in `decisions.md` which entries it covers",
+        "his answer counts for each of them, with each entry's own `Run:` line",
+        "When something Juan asked for is live, done or broken, save it as news in that same wake, also when a wake brought it",
+        "whenever you mark a line of his `[x]`",
+        "`item <n>. <name> has a finished line with no news saved: <words>`. On that wake, save the missing news",
+    ):
+        assert term in text, term
+
+
+def test_pilot_instructions_name_the_same_rules():
+    text = INSTRUCTIONS.read_text()
+    for term in (
+        "answer him first, in your own words",
+        "if he asks for shorter, make it shorter",
+        "names every open question and all the news, each by its marker and order name",
+        "never point at an older message, and never name a question without its reason",
+        "write nothing when nothing is new; when something is new, the reply is the output of `outbox.py compose`",
+        "A question is its reason, then the question.",
+        "If his yes covers the step, do not ask; it covers it only when his own words plainly name that step, and you log those words in `decisions.md`. When there is any doubt, ask: add it again with `--not-covered <N>`.",
+        "Related steps are one question",
+        "with each entry's own Run: line",
+        "is live, done or broken, save it as news in that same wake",
+        "News stays in the list until a reply to a message Juan typed has shown it.",
+        "so the list is not repeated after it",
+        "While Remote Control is on and an item is new, send one PushNotification with the push text; while it is off, send none.",
+    ):
+        assert term in text, term
+
+
+def test_readme_names_the_same_rules():
+    text = README.read_text()
+    for term in (
+        "`add` refuses an item with no reason, a reason over 30 words or a short line over 14",
+        "`add` refuses a new question on it the first time and shows your earlier words",
+        "two lines per item with a blank line between items",
+        "checks only the markers, one for each open item, and never compares words",
+        "at most once per turn",
+        "News stays in the list until a reply to a message you typed has shown it",
+        "A wake or a push alone never removes it.",
+        "a finished `- [x]` line of your list with no news saved for its order",
+        "its last news, when it has any, stands in place of moving or not moving",
+        "It does not run after a `!` command of yours",
+    ):
+        assert term in text, term
+
+
+def test_pilot_rules_hold_no_replaced_rule():
+    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS, README):
+        text = path.read_text()
+        for term in (
+            "3 short lines",
+            "ends with exactly",
+            "End your reply with",
+            "ends with the list",
+            "ends with the whole list",
+            "the list at the end of the reply",
+            "you may answer with the questions in short",
+            "until a push that held it was sent",
+            "A result leaves it after the reply that shows it",
+            "A done order is not announced",
+            "only when Juan asked to hear about it",
+            "may instead give the questions in short",
+            "one short line per item",
+            "one line per order of the day",
+            "moving, waiting on you, waits until",
+        ):
+            assert term not in text, f"{path.name}: {term}"
+
+
+def test_every_outbox_add_example_has_a_reason_and_passes_the_limits():
+    for path in (SKILLS / "pilot" / "SKILL.md", INSTRUCTIONS, README):
+        examples = re.findall(r"outbox\.py (add --kind [^`]*)`", path.read_text())
+        assert examples, path.name
+        for example in examples:
+            words = shlex.split(example)
+            assert words.count("--reason") == 1, example
+            reason, text = words[words.index("--reason") + 1 :]
+            assert 0 < len(reason.split()) <= outbox.MAX_REASON, example
+            assert 0 < len(text.split()) <= outbox.MAX_WORDS, example
+            if "decision" in words:
+                assert not outbox.internal(reason, "") and not outbox.internal(text, ""), example
+
+
 def test_pilot_skill_manages_by_juans_rules():
     text = (SKILLS / "pilot" / "SKILL.md").read_text()
     rules = text[text.index("## Juan's rules") : text.index("## Context size")]
@@ -323,7 +436,7 @@ def test_pilot_skill_runs_juans_day():
         assert term in day, term
     for term in (
         "never uses a bare letter, a session name or a file name",
-        '**"rundown"** and **"How\'s it going?"** are answered with exactly the output of `outbox.py rundown`',
+        '**"rundown"** and **"How\'s it going?"** are answered with the output of `outbox.py rundown`',
         "`1 yes, 8.a no`",
     ):
         assert term in text, term

@@ -89,6 +89,16 @@ id in <dir>/pilot.session under the config_dirs of workspaces.json, by outbox.re
 such transcript it is off. With Remote Control off, or nothing unpushed, there is no line. The snapshot
 keeps `unpushed`, the last news time of each ref that is still unpushed. Unpushed items are checked on
 every poll; the baseline poll reports nothing.
+
+A finished line is an indented `- [x] <words>` line under a `## <n>. <name>` heading. It has its news saved
+when outbox.json has a result of that item, open or closed, whose `at` is later than 10 minutes before the
+poll that first saw the line finished; a result with no readable `at` does not count. A line with no such
+result on two polls is news, once, as `item <n>. <name> has a finished line with no news saved: <words>`.
+The snapshot keeps `finished`, by the words of each line seen: the time it was first seen while it waits for
+its second poll, then null, which is settled and never news. Words stay there when their line or the whole
+file is gone, or its item is renumbered or renamed, and leave only when the same words are a `- [ ] ` line
+and no finished one. Finished lines are checked on every poll; with no saved snapshot, or one with no
+`finished`, the poll settles every line already finished. An unreadable outbox.json leaves `finished` as it is.
 """
 import argparse
 import glob
@@ -108,6 +118,7 @@ import outbox  # noqa: E402
 PAUSE_LIMIT = 300
 STUCK_AFTER = 15 * 60
 UNPUSHED_AFTER = timedelta(minutes=10)
+NEWS_BEFORE = timedelta(minutes=10)
 ENDED = {"done", "stopped", "blocked", "failed", "waiting", "idle"}
 SESSION = re.compile(r"\(session ([0-9a-f-]{36})\)")
 TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
@@ -130,6 +141,7 @@ TASK_ID = re.compile(r"<task-id>(\w+)</task-id>")
 HEADING = re.compile(r"^## (\d+)\. (.+?)( \(closed\))?$")
 ORDER = re.compile(r"^- \[([^\]\s]+)\] ")
 WAITS = re.compile(r"^# waits until (\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}): ")
+CHECK = re.compile(r"^\s+- \[([ x])\] (.*\S)")
 QUESTION = ("open", "new", "sent", "later")
 
 
@@ -436,6 +448,50 @@ def unpushed(folder, saved, now):
     return news, {"unpushed": told}
 
 
+def later(at, limit):
+    """True when the ISO time `at` is later than `limit`, and False when it cannot be read."""
+    try:
+        return datetime.fromisoformat(at) > limit
+    except (TypeError, ValueError):
+        return False
+
+
+def finished(folder, saved, now):
+    """The news of finished lines at `now`, an aware datetime, and the new `finished` state.
+
+    `saved` is None for no baseline."""
+    done, undone = {}, set()
+    for number, name, _, lines, _ in day(read(os.path.join(folder, "orders.md"))):
+        for line in lines:
+            match = CHECK.match(line)
+            if match and match[1] == "x":
+                done.setdefault(match[2], (number, name))
+            elif match:
+                undone.add(match[2])
+    before = (saved or {}).get("finished")
+    if before is None:
+        return [], {"finished": dict.fromkeys(done)}
+    try:
+        results = [(i.get("item"), i.get("at")) for i in outbox.load(folder)["items"] if i.get("kind") == "result"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return [], {"finished": before}
+    seen = {words: first for words, first in before.items() if words in done or words not in undone}
+    news = []
+    for words, (number, name) in done.items():
+        first = seen.get(words)
+        if words in seen and first is None:
+            continue
+        limit = (datetime.fromisoformat(first) if first else now) - NEWS_BEFORE
+        if any(item == name and later(at, limit) for item, at in results):
+            seen[words] = None
+        elif first:
+            news.append(f"item {number}. {name} has a finished line with no news saved: {words}")
+            seen[words] = None
+        else:
+            seen[words] = now.isoformat(timespec="seconds")
+    return news, {"finished": seen}
+
+
 def load_saved(path):
     """The saved snapshot, or None when it is missing or unreadable."""
     try:
@@ -481,11 +537,14 @@ def main():
         now = datetime.now()
         timer_news, timer_state = timers(folder, saved, now)
         item_news, item_state = items(folder, saved, snapshot["sessions"], now)
-        unpushed_news, unpushed_state = unpushed(folder, saved, datetime.now(timezone.utc))
-        news += timer_news + item_news + unpushed_news
+        utc_now = datetime.now(timezone.utc)
+        unpushed_news, unpushed_state = unpushed(folder, saved, utc_now)
+        finished_news, finished_state = finished(folder, saved, utc_now)
+        news += timer_news + item_news + unpushed_news + finished_news
         snapshot.update(timer_state)
         snapshot.update(item_state)
         snapshot.update(unpushed_state)
+        snapshot.update(finished_state)
         held = paused(folder)
         if held is not None:
             accept |= held

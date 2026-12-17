@@ -3,11 +3,13 @@
 
 Run as `outbox.py --dir <pilot folder> <command>`. The state lives in <dir>/outbox.json as
 {"items": [...], "sent": [{at, text}, ...]}; a missing file counts as empty. Every item has ref,
-kind, item, text, state, at (the UTC time it was added), pushed and shown. `item` is the name of the
-item's `## <n>. <name>` heading in <dir>/orders.md, so its number is looked up there and survives a
-renumbered day. `text` is the short line of at most 14 words. `state` is open or closed; the old
-states new, sent and later are read as open. Every write goes to a temp file and then os.replace.
-Standard library only.
+kind, item, text, reason, state, at (the UTC time it was added), pushed and shown. `item` is the name
+of the item's `## <n>. <name>` heading in <dir>/orders.md, so its number is looked up there and
+survives a renumbered day. `text` is the short line of at most 14 words, and `reason` has at most 30.
+For a decision, `text` is the question and `reason` is why it is asked; for a result, `text` is what
+happened and `reason` is what it means for Juan. Items saved before reasons were stored have none and
+print as their one short line everywhere. `state` is open or closed; the old states new, sent and
+later are read as open. Every write goes to a temp file and then os.replace. Standard library only.
 
 A decision (a question) is the ASK JUAN entry at its ref <file>#<n>: the text of <file> from the line
 that starts with `<n>. ` up to the next numbered entry. The entry starts with ASK JUAN, after an
@@ -20,19 +22,27 @@ When an item has several open questions they are lettered in the order added: th
 gives the first one `a` and takes `b`, and a later one takes the letter after the highest open one.
 A letter is stored on the item and never changes. A lone question has none.
 
-  add --kind decision|result --item <n> --ref <ref> <short line...>
-                                           refuses a short line of 15 or more words and an item number
-                                           not in orders.md. For a question it also refuses a bare
-                                           letter or an internal name in the short line, and an entry
-                                           that cannot be read, does not start with ASK JUAN, or lacks
-                                           one of the four lines. A ref that was closed with an answer
-                                           is refused with `already answered: <answer>`; any other ref
-                                           already in the outbox changes nothing
-  compose                                  the list: the short line of every open item, or nothing
+  add --kind decision|result --item <n> --ref <ref> --reason "<words>" [--not-covered <N>] <short line...>
+                                           refuses an empty short line or one of 15 or more words, a
+                                           missing or empty reason or one of 31 or more words, and an
+                                           item number not in orders.md. For a question it also refuses
+                                           a bare letter or an internal name in the short line or the
+                                           reason, and an entry that cannot be read, does not start
+                                           with ASK JUAN, or lacks one of the four lines. A ref that
+                                           was closed with an answer is refused with `already answered:
+                                           <answer>`; any other ref already in the outbox changes
+                                           nothing. A question that passes all of this is still refused
+                                           while N, 0 when not given, is not the number of lines Juan
+                                           already said on the order, and those lines are printed:
+                                           its indented `- [ ] ` and `- [x] ` lines in orders.md, then
+                                           each of its answered questions with his answer. If they cover
+                                           the question, do not ask it; if they do not, add it again with
+                                           that number. A result never needs N
+  compose                                  the list: every open item with its reason, or nothing
   show <n>|<n>.<letter>                    the order's items whole: its newest result, open or closed,
                                            and its open questions; <n>.<letter> is that question alone
   list                                     the open items, one line each, with kind, ref and state
-  rundown                                  one line per order of the day, with its state
+  rundown                                  one entry per order of the day: its open items, or its state
   close <n>|<n>.<letter>... [--answer "<words>"]
                                            closes the open question of each item n and stores the
                                            answer on it. <n> alone is refused, naming the letters,
@@ -45,15 +55,18 @@ A letter is stored on the item and never changes. A lone question has none.
   push-result                              PostToolUse hook for PushNotification
   remote-control <config_dir> <session_id> prints on or off for that session's transcript
 
-Every item line that code prints starts with the marker of its order: `🔳 <n>` for an open order,
-paused ones included, and `✅ <n>` for one whose heading ends with ` (closed)`, with `.<letter>` after
-the number for a lettered question. When two headings share a name, the open one is the order. A
-paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is not in
-orders.md has the marker `🔳` with no number. No line starts with digits and a dot.
+The first line of every item and order that code prints starts with the marker of its order: `🔳 <n>`
+for an open order, paused ones included, and `✅ <n>` for one whose heading ends with ` (closed)`, with
+`.<letter>` after the number for a lettered question. When two headings share a name, the open one is
+the order. A paused order, as watcher.py reads it, has `, paused` after its name. An item whose order is
+not in orders.md has the marker `🔳` with no number. None of these lines starts with digits and a dot.
 
-compose prints one line per open item, `<marker> <name>: <text>`, the results first and then the
-questions, each group in Juan's order and an order's questions by letter. It prints nothing only
-when no item is open, changes no state, and reads only outbox.json and orders.md.
+The short line of an item is `<marker> <name>: <text>`. compose prints each open item on two lines,
+with one blank line between items. A question is `<marker> <name>: <reason>` with its text on the
+next line, and a result is its short line with its reason on the next line. An item with no reason is
+its short line alone. The results come first and then the questions, each group in Juan's order and an
+order's questions by letter. It prints nothing only when no item is open, changes no state, and reads
+only outbox.json and orders.md.
 
 show prints items whole, as blocks with one blank line between them, and changes no state.
   - A result is its short line, then its stored entry word for word.
@@ -61,36 +74,48 @@ show prints items whole, as blocks with one blank line between them, and changes
     its Run: line when it has one, and the question last. A question saved with no stored parts is
     its short line alone.
 
-The push text is the line `<N> need you`, then the output of compose.
+The push text is the line `<N> need you`, where N is the number of open items, then the short line of
+each one, in the order of compose.
 
-rundown prints one line per `## <n>. <name>` heading of orders.md, in file order, as
-`<marker> <name>: <state>`. The state is the first of these that holds: closed; paused; waiting on
-you, when the order has an open question; waits until <time>; moving; not moving. Paused, waiting
-on a time and moving are read as watcher.py reads them, with the sessions of <dir>/watcher-state.json;
-a missing or unreadable snapshot means no session is moving.
+rundown prints one entry per `## <n>. <name>` heading of orders.md, in file order. An order with open
+items, closed and paused orders included, is all of them, exactly as compose prints them. Any other
+order is the line `<marker> <name>: <state>`, where the state is the first of these that holds: closed;
+paused; waits until <time>; moving; not moving. In place of moving or not moving stands the order's
+newest result, when it has one, as compose prints it. When two headings share a name, the items and
+results are only under the one that is the order. An entry of more than one line has a blank line before
+and after it. Paused, waiting on a time and moving are read as watcher.py reads them, with the sessions
+of <dir>/watcher-state.json; a missing or unreadable snapshot means no session is moving.
 
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
-  - stop-check passes when the list is empty. Otherwise the first of these four rules that holds
-    decides, where the reply is last_assistant_message with trailing whitespace stripped:
-      1. The reply ends with exactly the output of compose: it passes, and every open item is marked
-         shown and every open result is closed, except a result with pushed false while Remote
-         Control is on: that one stays open, so it is in every message until a push that held it
-         was sent or a later passing reply shows it with Remote Control off.
-      2. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
+  - stop-check looks in the reply, last_assistant_message, for the marker of every open item and never
+    compares words. A marker must appear at least as many times as there are open items with it,
+    because news and a question of one order share theirs; `🔳 1` is not found in `🔳 10` or `🔳 1.a`,
+    nor the `🔳` of an order not in orders.md in `🔳 1`. typed is read from <dir>/turn.json; a missing
+    or unreadable file counts as untyped. Before any rule, also with no open item, a prompt_id that
+    differs from the stored one stores a typed turn, as in display-check. The first of these rules
+    that holds decides:
+      1. No item is open: it passes.
+      2. The turn is not typed and no open item has shown false: it passes.
+      3. Every marker appears often enough: it passes and every open item is marked shown. On a typed
+         turn every open result is also closed, except one with pushed false while Remote Control is
+         on. Nothing else closes a result but drop, so news shown on a wake or pushed stays in the list.
+      4. stop_hook_active is true: it passes and changes no state, so a stop it blocked is never
          blocked a second time.
-      3. The turn is typed, no open item has shown false, and the reply holds the marker and name
-         of an open item, as its line in the list starts: it passes and changes no state. typed is
-         read from <dir>/turn.json; a missing or unreadable file counts as untyped.
-      4. Anything else: it blocks the stop, with the whole list in its reason.
+      5. Anything else: it blocks the stop. The reason names the missing markers, with `(<found> of
+         <needed>)` when a marker is needed more than once, and holds the whole list.
   - prompt-check writes <dir>/turn.json as {"typed", "prompt_id", "displayed"}: typed is false when
     the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
     list this turn last showed, starts empty. An untyped prompt with the same prompt_id as a stored
-    typed turn is a notification landing in the middle of it, and leaves the file as it is. It never
+    typed turn is a notification landing in the middle of it, and leaves the file as it is. It does
+    not run for a turn a `!` command starts; display-check and stop-check store that one. It never
     blocks.
-  - display-check returns no replacement on a typed turn. On an untyped turn it replaces every batch
+  - display-check first compares its prompt_id with the stored one. When both are non-empty and
+    differ, a `!` command of Juan started the turn, and it stores that turn in turn.json as typed,
+    with the new prompt_id and an empty displayed. It returns no replacement on a typed turn, nor
+    when it cannot read turn.json. On an untyped turn it replaces every batch
     with nothing, except a final batch that comes while an open item has shown false and compose
     differs from displayed: that batch is replaced by exactly the output of compose, which is stored
     as displayed. final ends each message, not the turn, so a list that grew since an earlier
@@ -99,9 +124,8 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     item has pushed false, and any push that is not exactly the push text, which it then names. It
     records nothing.
   - push-result records a push only when the tool's answer has `pushSent: true`: every open item
-    whose short line the message held is marked pushed, each such result that was already shown is
-    closed, and the message is appended to `sent`. Any other answer records nothing, so the same
-    push is accepted again.
+    whose short line the message held is marked pushed, and the message is appended to `sent`. It
+    closes nothing. Any other answer records nothing, so the same push is accepted again.
 Remote Control is off when the transcript's last remote_session_change url is not a claude.ai
 session link, when there is no such line, or when the transcript cannot be read.
 """
@@ -112,18 +136,24 @@ import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import watcher  # noqa: E402
 
 MAX_WORDS = 14
+MAX_REASON = 30
 SESSION_LINK = "https://claude.ai/code/session_"
 BACKSTOP = "ease pilot backstop tick"
-STOP_REASON = "End your reply with exactly this list, word for word, and nothing after it:\n"
+STOP_REASON = (
+    "Missing from your reply: {missing}. Write the reply again with every open item by its marker and order "
+    "name, one marker for each item, in your own words or copied from this list:\n{items}"
+)
 NUMBERED = re.compile(r"\d+\. ")
 LABELS = ("What", "Found", "Built", "Yes", "No", "Run")
 LABEL = re.compile(rf"({'|'.join(LABELS)}):\s*(.*)")
+CHECKLIST = re.compile(r"\s+- \[[ x]\] ")
 TARGET = re.compile(r"(\d+)(?:\.([a-z]))?")
 SLUG = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -197,11 +227,27 @@ def parts(text):
     return found
 
 
+def headings(text):
+    """Each order of watcher.day by its name, from the `## <n>. <name>` headings of orders.md. When two
+    headings share a name, the open one is used."""
+    return {order[1]: order for order in sorted(watcher.day(text), key=lambda order: not order[2])}
+
+
 def numbers(text):
-    """Each order's (number, closed, paused) by its name, from the `## <n>. <name>` headings of
-    orders.md. When two headings share a name, the open one is used."""
-    headings = sorted(watcher.day(text), key=lambda order: not order[2])
-    return {name: (number, closed, paused) for number, name, closed, _, paused in headings}
+    """Each order's (number, closed, paused) by its name."""
+    return {name: (number, closed, paused) for name, (number, _, closed, _, paused) in headings(text).items()}
+
+
+def said(state, orders_text, name):
+    """What Juan already said on the order with this name, one line each: its checklist lines in
+    orders.md, then its answered questions, each with his answer."""
+    checklist = [text for text in headings(orders_text)[name][3] if CHECKLIST.match(text)]
+    answered = [
+        f"{item['text']} His answer: {item['answer']}"
+        for item in state["items"]
+        if item.get("item") == name and item["kind"] == "decision" and item["state"] == "closed" and item.get("answer")
+    ]
+    return [" ".join(text.split()) for text in checklist + answered]
 
 
 def internal(text, orders_text):
@@ -249,11 +295,28 @@ def marker(number, closed, letter=None):
     return f"{sign} {number}.{letter}" if letter else f"{sign} {number}"
 
 
+def marker_of(item, by_name):
+    number, closed, _ = by_name.get(item.get("item"), (None, False, False))
+    return marker(number, closed, item.get("letter"))
+
+
+def missing(items, by_name, reply):
+    """The markers that the reply holds fewer times than there are items with them, each followed by
+    `(<found> of <needed>)` when it is needed more than once."""
+    short = []
+    for mark, needed in Counter(marker_of(item, by_name) for item in items).items():
+        longer = r"\d|\.[a-z]" if mark[-1].isalnum() else r" ?\d"  # what would make it another marker
+        found = len(re.findall(f"{re.escape(mark)}(?!{longer})", reply))
+        if found < needed:
+            short.append(f"{mark} ({found} of {needed})" if needed > 1 else mark)
+    return short
+
+
 def head(item, by_name):
     """The item's marker and the name of its order, with `, paused` for a paused order."""
     name = item.get("item")
-    number, closed, paused = by_name.get(name, (None, False, False))
-    start = marker(number, closed, item.get("letter"))
+    paused = by_name.get(name, (None, False, False))[2]
+    start = marker_of(item, by_name)
     return f"{start} {name}{', paused' if paused else ''}" if name else start
 
 
@@ -261,6 +324,17 @@ def line(item, by_name):
     """The short line `<marker> <name>: <text>`, or `<marker> <text>` for an item saved before
     items had names."""
     return f"{head(item, by_name)}{': ' if item.get('item') else ' '}{item['text']}"
+
+
+def listed(item, by_name):
+    """The item as the list prints it: a question's reason and then its text, or a result's text and
+    then its reason, on two lines. An item with no reason is its short line."""
+    reason = item.get("reason")
+    if not reason:
+        return line(item, by_name)
+    if item["kind"] == "decision":
+        return f"{head(item, by_name)}: {reason}\n{item['text']}"
+    return f"{line(item, by_name)}\n{reason}"
 
 
 def block(item, by_name):
@@ -275,9 +349,9 @@ def block(item, by_name):
 
 
 def compose(state, orders_text):
-    """The list: the short line of every open item, or "" when none is open."""
+    """The list: every open item with its reason, one blank line between them, or "" when none is open."""
     by_name = numbers(orders_text)
-    return "\n".join(line(item, by_name) for item in open_items(state, by_name))
+    return "\n\n".join(listed(item, by_name) for item in open_items(state, by_name))
 
 
 def show(state, orders_text, number, letter):
@@ -292,31 +366,46 @@ def show(state, orders_text, number, letter):
 
 
 def push_text(state, orders_text):
-    """The push: `<N> need you`, then the list."""
-    text = compose(state, orders_text)
-    return f"{len(text.splitlines())} need you\n{text}"
+    """The push: `<N> need you`, then the short line of each of the N open items."""
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    return "\n".join([f"{len(items)} need you", *(line(item, by_name) for item in items)])
 
 
 def rundown(folder, state, orders_text):
-    """One line per heading of orders.md, in file order: `<marker> <name>: <state>`."""
-    asked = {item.get("item") for item in state["items"] if item["kind"] == "decision" and item["state"] == "open"}
+    """One entry per heading of orders.md, in file order: the order's open items as the list prints them,
+    or else one line with its state, where its newest result replaces moving and not moving."""
     sessions = (watcher.load_saved(os.path.join(folder, "watcher-state.json")) or {}).get("sessions", {})
     now = datetime.now()
-    found = []
-    for number, name, closed, lines, paused in watcher.day(orders_text):
+    by_name, chosen = numbers(orders_text), headings(orders_text)
+    entries = []
+    for order in watcher.day(orders_text):
+        number, name, closed, lines, paused = order
+        mine = []
+        if chosen.get(name) == order:
+            del chosen[name]  # so an identical second heading does not print them again
+            mine = [item for item in state["items"] if item.get("item") == name]
+        still_open = open_items({"items": mine}, by_name)
+        results = [item for item in mine if item["kind"] != "decision"]
         until = next((watcher.WAITS.match(text)[1] for text in lines if watcher.waiting([text], now)), None)
         if closed:
             status = "closed"
         elif paused:
             status = "paused"
-        elif name in asked:
-            status = "waiting on you"
         elif until:
             status = f"waits until {until}"
         else:
             status = "moving" if watcher.moving(lines, sessions) else "not moving"
-        found.append(f"{marker(number, closed)} {name}: {status}")
-    return "\n".join(found)
+        if still_open:
+            entries.append("\n\n".join(listed(item, by_name) for item in still_open))
+        elif results and status in ("moving", "not moving"):
+            entries.append(listed(results[-1], by_name))
+        else:
+            entries.append(f"{marker(number, closed)} {name}: {status}")
+    text = "".join(entries[:1])
+    for above, below in zip(entries, entries[1:]):
+        text += ("\n\n" if "\n" in above + below else "\n") + below
+    return text
 
 
 def close_refs(state, refs):
@@ -354,34 +443,44 @@ def remote_control_on(path):
     return isinstance(url, str) and url.startswith(SESSION_LINK)
 
 
+def current_turn(folder, hook):
+    """The turn of turn.json. When the hook runs with another prompt_id, the turn started with no
+    UserPromptSubmit, after a `!` command, so it is stored and returned as a new turn Juan typed."""
+    with open(os.path.join(folder, "turn.json")) as file:
+        turn = json.load(file)
+    prompt_id = hook.get("prompt_id")
+    if prompt_id and turn.get("prompt_id") and prompt_id != turn["prompt_id"]:
+        turn = {"typed": True, "prompt_id": prompt_id, "displayed": ""}
+        write(folder, "turn.json", turn)
+    return turn
+
+
 def stop_check(folder, hook):
+    try:
+        typed = current_turn(folder, hook)["typed"] is True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        typed = False
     state = load(folder)
     orders_text = orders(folder)
-    text = compose(state, orders_text)
-    if not text:
+    by_name = numbers(orders_text)
+    items = open_items(state, by_name)
+    if not items:
         return 0
-    reply = (hook.get("last_assistant_message") or "").rstrip()
-    if reply.endswith(text):
+    if not typed and all(item.get("shown") for item in items):
+        return 0
+    short = missing(items, by_name, hook.get("last_assistant_message") or "")
+    if not short:
         remote = remote_control_on(hook.get("transcript_path"))
-        for item in state["items"]:
-            if item["state"] == "open":
-                item["shown"] = True
-                if item["kind"] != "decision" and (item.get("pushed") or not remote):
-                    item["state"] = "closed"
+        for item in items:
+            item["shown"] = True
+            if typed and item["kind"] != "decision" and (item.get("pushed") or not remote):
+                item["state"] = "closed"
         save(folder, state)
         return 0
     if hook.get("stop_hook_active"):
         return 0
-    try:
-        with open(os.path.join(folder, "turn.json")) as file:
-            typed = json.load(file)["typed"] is True
-    except (OSError, ValueError, TypeError, KeyError):
-        typed = False
-    by_name = numbers(orders_text)
-    items = open_items(state, by_name)
-    if typed and all(item.get("shown") for item in items) and any(head(item, by_name) in reply for item in items):
-        return 0
-    print(json.dumps({"decision": "block", "reason": f"{STOP_REASON}{text}"}))
+    reason = STOP_REASON.format(missing=", ".join(short), items=compose(state, orders_text))
+    print(json.dumps({"decision": "block", "reason": reason}))
     return 0
 
 
@@ -402,8 +501,7 @@ def prompt_check(folder, hook):
 
 
 def display_check(folder, hook):
-    with open(os.path.join(folder, "turn.json")) as file:
-        turn = json.load(file)
+    turn = current_turn(folder, hook)
     if turn["typed"]:
         return 0
     state = load(folder)
@@ -424,7 +522,7 @@ def push_check(folder, hook):
     if not remote_control_on(hook.get("transcript_path")):
         print(
             "Push refused: Remote Control is off, so send no push. "
-            "End your reply with exactly the output of outbox.py compose.",
+            "What is new goes in your reply.",
             file=sys.stderr,
         )
         return 2
@@ -449,8 +547,6 @@ def push_result(folder, hook):
     for item in state["items"]:
         if item["state"] == "open" and line(item, by_name) in held:
             item["pushed"] = True
-            if item["kind"] != "decision" and item.get("shown"):
-                item["state"] = "closed"
     state.setdefault("sent", []).append({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "text": text})
     save(folder, state)
     return 0
@@ -491,6 +587,8 @@ def main():
     add_parser.add_argument("--kind", required=True, choices=["decision", "result"])
     add_parser.add_argument("--item", required=True, type=int)
     add_parser.add_argument("--ref", required=True)
+    add_parser.add_argument("--reason", default="")
+    add_parser.add_argument("--not-covered", type=int, default=0)
     add_parser.add_argument("text", nargs="*")
     commands.add_parser("compose")
     commands.add_parser("show").add_argument("target", type=target)
@@ -532,6 +630,11 @@ def main():
         if count == 0 or count > MAX_WORDS:
             print(f"outbox: item has {count} words; the limit is {MAX_WORDS}", file=sys.stderr)
             return 1
+        reason = " ".join(options.reason.split())
+        count = len(reason.split())
+        if count == 0 or count > MAX_REASON:
+            print(f"outbox: reason has {count} words; the limit is {MAX_REASON}", file=sys.stderr)
+            return 1
         old = next((item for item in state["items"] if item["ref"] == options.ref), None)
         if old and old["state"] == "closed" and old.get("answer"):
             print(f"already answered: {old['answer']}", file=sys.stderr)
@@ -543,10 +646,12 @@ def main():
         if name is None:
             print(f"outbox: no item {options.item} in orders.md", file=sys.stderr)
             return 1
-        item = {"ref": options.ref, "kind": options.kind, "item": name, "text": text, "state": "open"}
+        item = {
+            "ref": options.ref, "kind": options.kind, "item": name, "text": text, "reason": reason, "state": "open",
+        }
         whole = entry(options.ref)
         if options.kind == "decision":
-            word = internal(text, orders_text)
+            word = internal(text, orders_text) or internal(reason, orders_text)
             if word:
                 print(f"outbox: {word!r} is a bare letter or an internal name; say it in plain words", file=sys.stderr)
                 return 1
@@ -564,6 +669,14 @@ def main():
             ]
             if missing:
                 print(f"outbox: the entry at {options.ref} lacks {', '.join(missing)}", file=sys.stderr)
+                return 1
+            earlier = said(state, orders_text, name)
+            if options.not_covered != len(earlier):
+                advice = (
+                    "outbox: if these cover it, do not ask; "
+                    f"if they do not, add it again with --not-covered {len(earlier)}"
+                )
+                print(*earlier, advice, sep="\n", file=sys.stderr)
                 return 1
             item.update(found)
             asked = questions(name)

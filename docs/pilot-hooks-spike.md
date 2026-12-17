@@ -149,8 +149,12 @@ A typed turn, for comparison:
 - The transcript does tell them apart. The user entry of the task turn has
   `"origin":{"kind":"task-notification","producer":"session-task",...}` and the typed one has
   `"origin":{"kind":"human"}`. The hook input does not carry `origin`.
-- Each turn got a new `prompt_id`, and the `MessageDisplay` and `Stop` calls of a turn carried
-  the same `prompt_id` as its `UserPromptSubmit`.
+- Each turn got a new `prompt_id`. In a turn that ran `UserPromptSubmit`, as both of these did,
+  the `MessageDisplay` and `Stop` calls carried the same `prompt_id` as its `UserPromptSubmit`.
+- Checked on 2026-12-16 with Claude Code 2.1.349: a `!` command starts a turn with no
+  `UserPromptSubmit`. `MessageDisplay` and `Stop` run for that turn with a new `prompt_id`. Every
+  turn a notification starts does run `UserPromptSubmit`, so a `prompt_id` first seen in
+  `MessageDisplay` or `Stop` belongs to a turn Juan started.
 - Checked on 2026-12-16 with Claude Code 2.1.349: `UserPromptSubmit` runs again for a
   notification in the middle of a turn, with that turn's `prompt_id`, while one that arrives
   after the turn ended gets a new `prompt_id`. A message typed during a background turn also
