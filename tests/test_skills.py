@@ -359,7 +359,7 @@ def test_pilot_skill_moves_running_sessions_between_models():
     steps = text[text.index("## Each wake") : text.index("### The model of a fresh start")]
     for term in (
         "A busy worker is never touched, except by a slow-down request in step 10 or a request to hand off from [The model of a fresh start](#the-model-of-a-fresh-start).",
-        "Log the old session, the new session, its model and, in a few words, the rule that picked it, and the old session's token count from [Context size](#context-size) in `decisions.md`.",
+        "Log the old session, the new session, the new session's model and, in a few words, the rule that picked it, and the old session's token count from [Context size](#context-size) in `decisions.md`.",
         "9. Log every start, stop and restart in `decisions.md`, with the session name and the reason. The line of each start, successor and restart also names the model and, in a few words, the rule that picked it.",
     ):
         assert term in steps, term
