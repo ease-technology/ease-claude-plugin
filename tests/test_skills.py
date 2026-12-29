@@ -300,6 +300,41 @@ def test_pilot_skill_names_its_rules():
         assert term in text, term
 
 
+def test_pilot_skill_holds_starts_at_the_limits():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    model = text[text.index("### The model of a fresh start") : text.index("### The pilot's own questions")]
+    for term in (
+        "When `Current session` or `Current week (all models)` is at 90 percent or more, no session starts for that order.",
+        "Its line in `orders.md` becomes `# waits until <reset time>: <line>`, backed by a `once` timer",
+        "The reset time is written as `YYYY-MM-DD HH:MM` in local time",
+        "a reset printed without a year is the next such date.",
+        "When both are at 90 percent or more, the order waits for the later reset.",
+        "The start made after the reset is the same start, so a successor keeps its `Continue from <path>` line.",
+        "When the read fails, or one of the three lines is missing or has no percent, no session starts in that workspace",
+        "the pilot adds one ASK JUAN question for the workspace, not one per start.",
+        "placed under the item of the first order it holds, and overnight it waits for the morning message like every question",
+        '"Start the ease sessions on Opus without reading the limits?"',
+        "After his yes, every start there carries `--model opus` until a read works again.",
+        "After his no, none starts there until a read works again.",
+        "When the watcher reports an item held by this gate as lost, start nothing and ask nothing more.",
+    ):
+        assert term in model, term
+    steps = text[text.index("## Each wake") : text.index("### The model of a fresh start")]
+    for term in (
+        "A worker whose last message is a usage-limit message is restarted by the rule and the first gate of [The model of a fresh start](#the-model-of-a-fresh-start), and that restart does not count toward the 3-restart limit.",
+        "That prompt is a wake, so it takes no model and no limit gate.",
+        "Start none while a usage-limit message from the last hour is in a worker's last message.",
+        "That sentence is the gate only for the Opus starts made after Juan's yes while the limits cannot be read; every other start follows the two gates of [The model of a fresh start](#the-model-of-a-fresh-start).",
+    ):
+        assert term in steps, term
+    follow_ups = text[text.index("### The pilot's own follow-ups") : text.index("## Juan's rules")]
+    for term in (
+        "the words name that start, such as `start order <slug>`, and for a successor they also hold its `Continue from <path>` line.",
+        "the pilot turns the `# waits until` line back into its order line and makes that same start, with a new limits read.",
+    ):
+        assert term in follow_ups, term
+
+
 def test_pilot_skill_talks_to_juan_by_name_and_reason():
     text = (SKILLS / "pilot" / "SKILL.md").read_text()
     talking = text[text.index("## Talking to Juan") : text.index("## Your own handoff")]
@@ -505,7 +540,7 @@ def test_pilot_skill_keeps_timers():
         "## Timers",
         "`- [<slug>] <workspace>: <goal>, since <since>. Report only what needs Juan, each as one ASK JUAN entry"
         " with no Run: command; when nothing does, write none.`",
-        "`max_workers`, usage-limit holds, the worktree rule and the 60-second start check all apply.",
+        "`max_workers`, the model rule and the limit gates of [The model of a fresh start](#the-model-of-a-fresh-start), the worktree rule and the 60-second start check all apply.",
         "a timer order has no checklist lines",
         "set the recurring line's `last` to the `fired at` time, or comment a once line out as `# done <time>: <line>`",
         "is logged in `decisions.md` and changes nothing: no order or worker starts, and the line's `last` stays",
