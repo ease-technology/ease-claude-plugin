@@ -263,15 +263,22 @@ WAKE = f'cd /tmp && {CLEAN_ENV} CLAUDE_CONFIG_DIR=/Users/j/.claude-ease claude -
 WORKER_FLAGS = "--permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json"
 
 
-def worker_start(name="pilot-add-login", flags=WORKER_FLAGS, env=CLEAN_ENV, prompt='"/ease:autopilot add login"'):
-    return f"cd ~/join-souk && {env} CLAUDE_CONFIG_DIR=/Users/j/.claude-souk claude --bg -n {name} {flags} {prompt}"
+def worker_start(
+    name="pilot-add-login",
+    flags=WORKER_FLAGS,
+    env=CLEAN_ENV,
+    model="--model opus",
+    prompt='"/ease:autopilot add login"',
+):
+    return f"cd ~/join-souk && {env} CLAUDE_CONFIG_DIR=/Users/j/.claude-souk claude --bg -n {name} {flags} {model} {prompt}"
 
 
 PILOT_COMMANDS = [
     "claude stop abc",
     "CLAUDE_CONFIG_DIR=~/.claude-souk claude stop abc",
     WAKE,
-    worker_start(),
+    worker_start(model="--model opus"),
+    worker_start(model="--model fable"),
     worker_start("pilot-add-login-2", prompt='"/ease:autopilot add login\nContinue from /x/handoffs/add-login.md"'),
     worker_start(prompt='"/ease:load-context souk\n/ease:autopilot add login\n  - [ ] test data on the accounts of everyone at joinsouk.com\nContext: the Souk app, repo souk"'),
 ]
@@ -318,6 +325,11 @@ def test_pilot_commands_get_no_allow_without_the_flag(repo, command):
         "CLAUDE_CONFIG_DIR=/a " + WAKE.split("&& ", 1)[1],
         WAKE.replace("CLAUDE_CONFIG_DIR=/Users/j/.claude-ease", "CLAUDE_CONFIG_DIR=~/.claude-ease"),
         worker_start().replace("CLAUDE_CONFIG_DIR=/Users/j/.claude-souk", "CLAUDE_CONFIG_DIR=~/.claude-souk"),
+        worker_start(model=""),
+        worker_start(model="--model sonnet"),
+        worker_start(flags="--model opus " + WORKER_FLAGS, model=""),
+        worker_start(model="", prompt='"/ease:autopilot add login" --model opus'),
+        WAKE.replace('"go on && stop"', '--model opus "go on && stop"'),
     ],
 )
 def test_no_allow_for_other_commands(repo, command):
