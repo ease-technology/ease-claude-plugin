@@ -1,13 +1,16 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
 from conftest import git_repo
 
 GUARD = Path(__file__).resolve().parent.parent / "pilot" / "guard.py"
+PILOT_SKILL = GUARD.parent.parent / "skills" / "pilot" / "SKILL.md"
 
 
 @pytest.fixture
@@ -290,6 +293,32 @@ def test_allows_pilot_commands_with_the_flag(repo, command):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == PILOT_ALLOW
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize("model", ["fable", "opus"])
+def test_allows_the_start_command_the_pilot_skill_gives(repo, model):
+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", PILOT_SKILL.read_text(), re.DOTALL | re.MULTILINE)
+    [command] = [
+        dedent(block)
+        for block in blocks
+        if block.lstrip().startswith("cd <path> && env -i") and "claude --bg -n pilot-<slug>" in block
+    ]
+    for placeholder, value in {
+        "<path>": "~/join-souk",
+        "<config_dir>": "/Users/j/.claude-souk",
+        "<slug>": "add-login",
+        "<project>": "souk",
+        "<goal>": "add login",
+        "<checklist lines>": "  - [ ] test data on the accounts of everyone at joinsouk.com",
+        "<starting context>": "Context: the Souk app, repo souk",
+        "<fable|opus>": model,
+    }.items():
+        assert placeholder in command, placeholder
+        command = command.replace(placeholder, value)
+    assert not re.search(r"<[^>]*>", command), command
+    result = guard(repo, command, allow_pilot=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == PILOT_ALLOW
 
 
 @pytest.mark.parametrize("command", PILOT_COMMANDS)
