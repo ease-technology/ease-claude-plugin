@@ -335,6 +335,35 @@ def test_pilot_skill_holds_starts_at_the_limits():
         assert term in follow_ups, term
 
 
+def test_pilot_skill_moves_running_sessions_between_models():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    waking = text[text.index("## Waking") : text.index("## Each wake")]
+    for term in (
+        "On every tick, also read the limits of each workspace that has a running managed session, as [The model of a fresh start](#the-model-of-a-fresh-start) says.",
+        "When the Fable week is at 90 percent or more, ask each running Fable session to hand off, as that part says, except one whose order Juan named Fable for.",
+        "No running session is stopped or reported for the session limit or the all-models week.",
+        "When the limits cannot be read on a tick, ask no running session to hand off.",
+    ):
+        assert term in waking, term
+    steps = text[text.index("## Each wake") : text.index("### The model of a fresh start")]
+    for term in (
+        "A busy worker is never touched, except by a slow-down request in step 10 or a request to hand off from [The model of a fresh start](#the-model-of-a-fresh-start).",
+        "Log the old session, the new session, its model and, in a few words, the rule that picked it, and the old session's token count from [Context size](#context-size) in `decisions.md`.",
+        "9. Log every start, stop and restart in `decisions.md`, with the session name and the reason. The line of each start, successor and restart also names the model and, in a few words, the rule that picked it.",
+    ):
+        assert term in steps, term
+    model = text[text.index("### The model of a fresh start") : text.index("### The pilot's own questions")]
+    for term in (
+        "When Juan names a model for a running order and the rule now picks a model other than the one its session runs on, ask that session to hand off: with [Sending a message](#sending-a-message), ask it to finish its step, run `/ease:handoff` and end `Order: handed off`.",
+        "Step 6 of [Each wake](#each-wake) then starts the successor by the rule. This holds for every managed session, handed-over ones included.",
+    ):
+        assert term in model, term
+    sending = text[text.index("## Sending a message") : text.index("## Talking to Juan")]
+    assert "A wake never takes `--model`: the session keeps the model saved at its start, and a wake with a flag starts a copy without its name, permission mode or guard." in sending
+    words = text[text.index("## Juan's words") : text.index("## Waking")]
+    assert "its model, read from `message.model` on the last assistant line of its transcript, skipping `<synthetic>` lines as [Context size](#context-size) does, or `model unknown` when it cannot be read," in words
+
+
 def test_pilot_skill_talks_to_juan_by_name_and_reason():
     text = (SKILLS / "pilot" / "SKILL.md").read_text()
     talking = text[text.index("## Talking to Juan") : text.index("## Your own handoff")]
