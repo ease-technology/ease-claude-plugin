@@ -43,6 +43,17 @@ def test_every_skill_has_name_and_description():
         assert field(lines, "description"), f"{path} has an empty description"
 
 
+def test_worker_agent_runs_on_opus_and_the_others_inherit():
+    models = {path.stem: field(frontmatter(path), "model") for path in (SKILLS.parent / "agents").glob("*.md")}
+    assert models == {
+        "worker": "opus",
+        "interviewer": "inherit",
+        "planner": "inherit",
+        "reviewer": "inherit",
+        "thread-judge": "inherit",
+    }
+
+
 def test_autopilot_skill_names_its_rules():
     text = (SKILLS / "autopilot" / "SKILL.md").read_text()
     for term in (
