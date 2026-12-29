@@ -442,6 +442,8 @@ def test_readme_names_the_same_rules():
         "a finished `- [x]` line of your list with no news saved for its order",
         "its last news, when it has any, stands in place of moving or not moving",
         "It does not run after a `!` command of yours",
+        '`claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json --model <fable|opus> "<prompt>"`',
+        "When the session limit or the all-models week is at 90% or more, the start waits until the reset",
     ):
         assert term in text, term
 
