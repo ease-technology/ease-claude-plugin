@@ -48,6 +48,7 @@ A letter is stored on the item and never changes. A lone question has none.
                                            answer on it. <n> alone is refused, naming the letters,
                                            when the item has several open questions
   drop <ref>... | drop --file <path>       closes refs, or every ref starting with <path>#
+  take                                     prints the waiting news and keeps it in inbox.taken
   stop-check                               Stop hook
   prompt-check                             UserPromptSubmit hook
   display-check                            MessageDisplay hook
@@ -86,6 +87,15 @@ results are only under the one that is the order. An entry of more than one line
 and after it. Paused, waiting on a time and moving are read as watcher.py reads them, with the sessions
 of <dir>/watcher-state.json; a missing or unreadable snapshot means no session is moving.
 
+take hands the news of <dir>/inbox.txt to the pilot. When $CLAUDE_CODE_SESSION_ID is not the content of
+<dir>/pilot.session it changes nothing, says so on stderr and exits 1. Otherwise, under the watcher's
+lock, it appends inbox.txt to <dir>/inbox.taken and then deletes inbox.txt, so a kill between the two
+repeats lines and never loses them. It prints all of inbox.taken, with the lines a turn that was cut
+left there. Then it writes the current turn's prompt id to <dir>/taken.turn: the promptId of the last
+`user` line that has one in this session's transcript, found under the config_dirs of
+<dir>/workspaces.json. With no transcript it leaves taken.turn as it is. stop-check deletes both files
+when that turn ends.
+
 The five hooks read the hook JSON on stdin; their shapes are in docs/pilot-hooks-spike.md. Each one
 allows everything, with exit 0 and no output, in a session whose id is not the content of
 <dir>/pilot.session, and on any error, such as a state file it cannot read.
@@ -105,6 +115,8 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
          blocked a second time.
       5. Anything else: it blocks the stop. The reason names the missing markers, with `(<found> of
          <needed>)` when a marker is needed more than once, and holds the whole list.
+    A stop it does not block, also because it cannot read outbox.json, ends the turn: when taken.turn
+    is the hook's prompt_id, inbox.taken and taken.turn are deleted. A blocked stop deletes nothing.
   - prompt-check writes <dir>/turn.json as {"typed", "prompt_id", "displayed"}: typed is false when
     the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
     `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
@@ -455,7 +467,8 @@ def current_turn(folder, hook):
     return turn
 
 
-def stop_check(folder, hook):
+def stop_block(folder, hook):
+    """The reason to block this stop, or None when it passes. Marks and closes what the reply showed."""
     try:
         typed = current_turn(folder, hook)["typed"] is True
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -465,9 +478,9 @@ def stop_check(folder, hook):
     by_name = numbers(orders_text)
     items = open_items(state, by_name)
     if not items:
-        return 0
+        return None
     if not typed and all(item.get("shown") for item in items):
-        return 0
+        return None
     short = missing(items, by_name, hook.get("last_assistant_message") or "")
     if not short:
         remote = remote_control_on(hook.get("transcript_path"))
@@ -476,11 +489,65 @@ def stop_check(folder, hook):
             if typed and item["kind"] != "decision" and (item.get("pushed") or not remote):
                 item["state"] = "closed"
         save(folder, state)
-        return 0
+        return None
     if hook.get("stop_hook_active"):
-        return 0
-    reason = STOP_REASON.format(missing=", ".join(short), items=compose(state, orders_text))
-    print(json.dumps({"decision": "block", "reason": reason}))
+        return None
+    return STOP_REASON.format(missing=", ".join(short), items=compose(state, orders_text))
+
+
+def stop_check(folder, hook):
+    try:
+        reason = stop_block(folder, hook)
+    except Exception:  # state it cannot read never blocks a stop
+        reason = None
+    if reason:
+        print(json.dumps({"decision": "block", "reason": reason}))
+    else:
+        forget_taken(folder, hook.get("prompt_id"))
+    return 0
+
+
+def forget_taken(folder, prompt_id):
+    """Deletes the taken news when the turn that ends, prompt_id, is the one that took it."""
+    if prompt_id and watcher.read(os.path.join(folder, "taken.turn")) == prompt_id:
+        for name in ("inbox.taken", "taken.turn"):
+            os.remove(os.path.join(folder, name))
+
+
+def current_prompt(folder, session_id):
+    """The promptId of the last `user` line that has one in the session's transcript, or None."""
+    try:
+        workspaces = json.loads(watcher.read(os.path.join(folder, "workspaces.json")))["workspaces"]
+        paths = [path for w in workspaces for path in watcher.transcripts(w["config_dir"], session_id)]
+        with open(paths[0], errors="replace") as file:
+            lines = file.readlines()
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+    for text in reversed(lines):
+        try:
+            found = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(found, dict) and found.get("type") == "user" and found.get("promptId"):
+            return found["promptId"]
+    return None
+
+
+def take(folder, session_id):
+    if not watcher.is_pilot(folder, session_id):
+        print("outbox: this session is not the pilot; it takes no news", file=sys.stderr)
+        return 1
+    inbox, taken = os.path.join(folder, "inbox.txt"), os.path.join(folder, "inbox.taken")
+    with watcher.locked(folder):
+        with open(taken, "a") as file:
+            file.write(watcher.read(inbox))
+        if os.path.exists(inbox):
+            os.remove(inbox)
+        print(watcher.read(taken), end="", flush=True)
+    prompt_id = current_prompt(folder, session_id)
+    if prompt_id:
+        with open(os.path.join(folder, "taken.turn"), "w") as file:
+            file.write(prompt_id)
     return 0
 
 
@@ -600,6 +667,7 @@ def main():
     drop_parser = commands.add_parser("drop")
     drop_parser.add_argument("--file")
     drop_parser.add_argument("refs", nargs="*")
+    commands.add_parser("take")
     for name in HOOKS:
         commands.add_parser(name)
     remote_parser = commands.add_parser("remote-control")
@@ -609,6 +677,8 @@ def main():
 
     if options.command in HOOKS:
         return run_hook(options.dir, HOOKS[options.command])
+    if options.command == "take":
+        return take(options.dir, os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
     if options.command == "remote-control":
         pattern = os.path.join(os.path.expanduser(options.config_dir), "projects", "*", f"{options.session_id}.jsonl")
         matches = glob.glob(pattern)
