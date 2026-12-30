@@ -46,7 +46,11 @@ working, even when its listed state is still an ended one.
 
 The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
   {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>],
-   "not_busy": <keeper runs in a row>, "no_watcher": <keeper runs in a row>}.
+   "not_busy": <keeper runs in a row>, "no_watcher": <keeper runs in a row>,
+   "wake": null or {"session", "lines", "tried_at", "sent", "completed", "fresh", "quiet"}}.
+`wake` is about the news that waits for the pilot `session`: its lines, the time of the last try to wake the
+pilot, whether that wake was sent, and how many completed wakes left those lines waiting. `fresh` and `quiet`
+are false until a fresh pilot was started for those lines and until the keeper gave up on them.
 A cut session with 3 failures for the resetsAt of its cut is no longer limited but ended, with its listed
 state or, when that is not an ended one, idle. That is news once, as `session <name> (<id>) is <state>: its
 resume after the limit failed 3 times`. A session whose id starts with one of `copies` is a copy a failed
@@ -234,11 +238,8 @@ def pending(config_dir, session_id):
     return bool(started - ended)
 
 
-def cut(config_dir, session_id):
-    """The (rateLimitType, resetsAt) of the usage limit that cut the session, or None when none did.
-
-    The session is cut when the last assistant line of its transcript, subagents' lines aside, is a limit error.
-    resetsAt is None when it is not a positive number."""
+def last_assistant(config_dir, session_id):
+    """The last assistant line of the session's transcript, subagents' lines aside, or None."""
     try:
         path = max(transcripts(config_dir, session_id), key=os.path.getmtime)
         with open(path) as file:
@@ -250,17 +251,25 @@ def cut(config_dir, session_id):
             line = json.loads(text)
         except ValueError:
             continue
-        if not isinstance(line, dict) or line.get("type") != "assistant" or line.get("isSidechain"):
-            continue
-        limits = line.get("quotaLimits")
-        if line.get("isApiErrorMessage") is not True or line.get("error") != "rate_limit":
-            return None
-        if not limits or not isinstance(limits, dict):
-            return None
-        resets_at = limits.get("resetsAt")
-        readable = type(resets_at) in (int, float) and resets_at > 0
-        return limits.get("rateLimitType"), resets_at if readable else None
+        if isinstance(line, dict) and line.get("type") == "assistant" and not line.get("isSidechain"):
+            return line
     return None
+
+
+def cut(config_dir, session_id):
+    """The (rateLimitType, resetsAt) of the usage limit that cut the session, or None when none did.
+
+    The session is cut when the last assistant line of its transcript is a limit error. resetsAt is None when
+    it is not a positive number."""
+    line = last_assistant(config_dir, session_id) or {}
+    limits = line.get("quotaLimits")
+    if line.get("isApiErrorMessage") is not True or line.get("error") != "rate_limit":
+        return None
+    if not limits or not isinstance(limits, dict):
+        return None
+    resets_at = limits.get("resetsAt")
+    readable = type(resets_at) in (int, float) and resets_at > 0
+    return limits.get("rateLimitType"), resets_at if readable else None
 
 
 def account_reset(config_dir, session_id):
@@ -271,7 +280,7 @@ def account_reset(config_dir, session_id):
 
 def load_keeper(folder):
     """The keeper's record in keeper.json, empty when the file is missing or unreadable."""
-    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0}
+    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0, "wake": None}
     return {**empty, **(load_saved(os.path.join(folder, "keeper.json")) or {})}
 
 

@@ -16,17 +16,25 @@ has a worker part and a pilot part, and an error in one does not stop the other.
 time and traceback and exits 1; launchd sends all output to <dir>/keeper.log.
 
 The worker part resumes each limited worker, as watcher.py defines it, once the resetsAt of its cut has
-passed. It stops the worker first unless it is listed as stopped, because resuming a running session starts a
+passed. It stops the worker first when it is listed with a pid, because resuming a running session starts a
 copy. The resume worked when claude prints `woke session <id>`; the worker is then left alone for 5 minutes,
 and being on the same cut after that is a failure. Any other output, an error or a timeout is a failure too,
-and a copy it started is recorded and stopped, again on every later run that still finds it running. A failure
-is tried again, on a later run when the command itself failed, until the third one for the same resetsAt; the
-watcher's poll then reports the worker. The record is <dir>/keeper.json, whose shape is in watcher.py.
+and a copy it started is recorded and stopped, again on every later run that still lists it as a background
+session with a pid. A failure is tried again, on a later run when the command itself failed, until the third
+one for the same resetsAt; the watcher's poll then reports the worker. The record is <dir>/keeper.json, whose
+shape is in watcher.py.
 
 The pilot part finds the pilot's session in the workspace named `ease`. From the second run in a row on with
 the pilot not busy and no watcher running, it does the watcher's poll, so a timer still lands in inbox.txt.
 A watcher runs only when the process of <dir>/watcher.pid is a watcher.py of this folder. When the sessions
 cannot be read, the part only sets its counts back to 0.
+
+News waits while inbox.txt or inbox.taken has a line. From the second run in a row on with the pilot not busy,
+the part then wakes a pilot that is listed with a pid, and tries again every 5 minutes while news waits. After
+an account-wide cut it waits for the resetsAt. A wake is a short haiku session that sends the pilot one message.
+It was sent when claude exits 0 and its answer starts with SENT, and it is completed when the pilot's last
+assistant line is later than the wake and is not an API error. The completed wakes are counted until a new line
+arrives.
 
 Standard library only, and valid on Python 3.9.
 """
@@ -41,7 +49,8 @@ import subprocess
 import sys
 import time
 import traceback
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import watcher  # noqa: E402
@@ -54,6 +63,12 @@ CLAUDE_TIMEOUT = 60
 STOP_WAIT = 10  # a stop finishes after `claude stop` returns
 WOKE_WAIT = 5 * 60
 QUIET_RUNS = 2  # one run can fall in the short gap between two turns or two watchers
+WAKE_WAIT = 5 * 60  # between two tries to wake the pilot
+WAKE = (
+    "Send one message with the SendMessage tool. The recipient is exactly `{address}`; use no other recipient, "
+    "also when the send fails. The message is exactly `ease pilot backstop tick: run the pilot's wake steps`. "
+    "Then answer with only SENT when the tool sent it, or with `Not sent.` and the exact error when it did not."
+)
 GO_ON = (
     "A usage limit cut this session, and that limit has now reset. Go on with your order from where you stopped: "
     "check what the interrupted step left behind, finish that step, and continue."
@@ -164,8 +179,10 @@ def may_act(folder):
     return bool(pilot_session(folder)) and watcher.paused(folder) is None
 
 
-def claude(cwd, config_dir, *args):
+def claude(cwd, config_dir, *args, stderr=subprocess.STDOUT):
     """Run one claude command. Returns whether it exited 0 in time, and what it printed.
+
+    With `stderr` None, its errors go to the keeper's own log and are not in what is returned.
 
     The environment is only what the login needs, because other Claude variables make a resume start a copy."""
     env = {name: os.environ[name] for name in ("HOME", "PATH", "USER", "LOGNAME") if name in os.environ}
@@ -173,7 +190,7 @@ def claude(cwd, config_dir, *args):
     try:
         result = subprocess.run(
             ["claude", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLAUDE_TIMEOUT,
+            stdout=subprocess.PIPE, stderr=stderr, timeout=CLAUDE_TIMEOUT,
         )
     except subprocess.TimeoutExpired as error:
         log(f"claude {args[0]} timed out")
@@ -204,7 +221,7 @@ def resume_worker(folder, worker, known, now, wait):
         if watcher.gave_up(keeper, session_id, worker["resetsAt"]):
             return
 
-    if worker.get("state") != "stopped":
+    if worker.get("pid"):
         claude(cwd, config_dir, "stop", short_id)
         wait(STOP_WAIT)
     if not may_act(folder):
@@ -236,7 +253,8 @@ def resume_workers(folder, now, wait):
     known = {short for _, s in listed for short in (s.get("id"), s["sessionId"][:8])}
     keeper = watcher.load_keeper(folder)
     for config_dir, s in listed:
-        if watcher.is_copy(keeper, s["sessionId"]) and s.get("state") != "stopped" and may_act(folder):
+        running = s.get("kind") == "background" and s.get("pid")
+        if running and watcher.is_copy(keeper, s["sessionId"]) and may_act(folder):
             claude(s.get("cwd"), config_dir, "stop", s.get("id") or s["sessionId"][:8])
     orders = watcher.read(os.path.join(folder, "orders.md"))
     for worker in watcher.limited_workers(orders, listed, keeper):
@@ -257,6 +275,66 @@ def watcher_runs(folder):
     return "watcher.py" in command and bool(re.search(re.escape(folder) + r"/?(\s|$)", command))
 
 
+def waiting_news(folder):
+    """The non-blank lines of inbox.taken and inbox.txt, read under the lock because `take` moves lines."""
+    with watcher.locked(folder):
+        text = [watcher.read(os.path.join(folder, name)) for name in ("inbox.taken", "inbox.txt")]
+    return [line for part in text for line in part.splitlines() if line.strip()]
+
+
+def wake_record(record, pilot_id, lines):
+    """The wake record that follows `record` when `lines` wait for the pilot, or None when none do."""
+    if not lines:
+        return None
+    if not record or record["session"] != pilot_id:
+        return {"session": pilot_id, "lines": lines, "tried_at": None, "sent": False, "completed": 0,
+                "fresh": False, "quiet": False}
+    new_line = Counter(lines) - Counter(record["lines"])
+    # The last wake was not about the new line, so it does not count for these lines either.
+    reset = {"sent": False, "completed": 0, "fresh": False, "quiet": False} if new_line else {}
+    return {**record, "lines": lines, **reset}
+
+
+def answered(config_dir, session_id, since):
+    """True when the session's last assistant line is later than `since` and is not an API error."""
+    line = watcher.last_assistant(config_dir, session_id) or {}
+    at = str(line.get("timestamp")).replace("Z", "+00:00")  # Python 3.9 does not read the Z
+    return not line.get("isApiErrorMessage") and watcher.later(at, datetime.fromtimestamp(since, timezone.utc))
+
+
+def deliver_news(folder, workspace, pilot_id, pilot, now):
+    """Wake the pilot when news waits and a try is due. `pilot` is its running session, or None."""
+    config_dir = os.path.expanduser(workspace["config_dir"])
+    keeper = watcher.load_keeper(folder)
+    before = keeper["wake"]
+    record = keeper["wake"] = wake_record(before, pilot_id, waiting_news(folder))
+    if record != before:
+        watcher.save(folder, keeper, "keeper.json")
+    if not record or not pilot or keeper["not_busy"] < QUIET_RUNS:
+        return
+    if record["tried_at"] is not None and now - record["tried_at"] < WAKE_WAIT:
+        return
+    if (watcher.account_reset(config_dir, pilot_id) or 0) > now:
+        return
+    if not may_act(folder) or pilot_session(folder) != pilot_id:
+        return
+    if record["sent"] and answered(config_dir, pilot_id, record["tried_at"]):
+        record["completed"] += 1
+    # Saved before the wake too, so a run killed during it still counts as a try.
+    record.update(tried_at=now, sent=False)
+    watcher.save(folder, keeper, "keeper.json")
+    ok, output = claude(
+        os.path.expanduser(workspace["path"]), config_dir,
+        "-p", WAKE.format(address=f"uds:/tmp/cc-socks/{pilot['pid']}.sock"),
+        "--model", "haiku", "--no-session-persistence", "--allowedTools", "SendMessage,ListAgents", stderr=None,
+    )
+    if ok and output.strip().startswith("SENT"):
+        record["sent"] = True
+        watcher.save(folder, keeper, "keeper.json")
+    else:
+        log(f"the pilot ({pilot_id}) was not woken: {' '.join(output.split())}")
+
+
 def tend_pilot(folder, now, wait):
     """The pilot part of a run."""
     ease = next(workspace for workspace in load_workspaces(folder) if workspace["name"] == "ease")
@@ -264,7 +342,8 @@ def tend_pilot(folder, now, wait):
     if not may_act(folder):
         return
     pilot_id = pilot_session(folder)
-    busy = any(s["sessionId"] == pilot_id and s.get("pid") and s.get("status") == "busy" for s in sessions or [])
+    pilot = next((s for s in sessions or [] if s["sessionId"] == pilot_id and s.get("pid")), None)
+    busy = pilot and pilot.get("status") == "busy"
     keeper = watcher.load_keeper(folder)
     before = keeper["not_busy"], keeper["no_watcher"]
     not_busy = 0 if sessions is None or busy else before[0] + 1
@@ -274,17 +353,18 @@ def tend_pilot(folder, now, wait):
         watcher.save(folder, keeper, "keeper.json")
     if no_watcher >= QUIET_RUNS:
         watcher.poll_once(folder, set(), now)
+    if sessions is not None:
+        deliver_news(folder, ease, pilot_id, pilot, now)
 
 
 def run(folder, now=None, wait=time.sleep):
-    """One keeper run at `now`, in epoch seconds. Returns the exit code."""
+    """One keeper run at `now`, in epoch seconds, by default the time each part starts. Returns the exit code."""
     if not may_act(folder):
         return 0
-    now = time.time() if now is None else now
     code = 0
     for part in (resume_workers, tend_pilot):
         try:
-            part(folder, now, wait)
+            part(folder, time.time() if now is None else now, wait)
         except Exception:
             log(f"keeper run failed\n{traceback.format_exc()}")
             code = 1

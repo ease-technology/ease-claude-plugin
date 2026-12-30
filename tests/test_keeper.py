@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -46,7 +46,7 @@ store.write_text(json.dumps(loaded))
 # Logs each call to calls.jsonl next to it. What it prints is the next text of its kind in answers.json, where
 # the last text of a kind repeats and a text starting with `exit ` or `hang ` also fails or never ends. The
 # kinds are agents, stop, resume (--bg --resume), start (--bg -n) and prompt (-p). It lists the sessions of
-# $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped and a wake marks it busy.
+# $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped with no pid and a wake marks it busy with one.
 FAKE_CLAUDE = """#!{python}
 import json, os, pathlib, sys, time
 
@@ -58,21 +58,24 @@ if kind != "agents":
         file.write(json.dumps({{"args": args, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
 listing = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents.json"
 sessions = json.loads(listing.read_text())
-defaults = {{"agents": json.dumps(sessions), "resume": "woke session " + args[-2][:8] if len(args) > 1 else ""}}
+defaults = {{"agents": json.dumps(sessions), "prompt": "SENT",
+            "resume": "woke session " + args[-2][:8] if len(args) > 1 else ""}}
 answers = json.loads((folder / "answers.json").read_text())
 texts = answers.get(kind) or [defaults.get(kind, "")]
 if len(texts) > 1:
     answers[kind] = texts[1:]
     (folder / "answers.json").write_text(json.dumps(answers))
 text = texts[0]
+if kind == "prompt":
+    print("Warning: sign in again soon", file=sys.stderr)
 print(text, flush=True)
 if text.startswith("hang "):
     time.sleep(30)
 for session in sessions:
     if kind == "stop" and session["id"] == args[1]:
-        session.update(state="stopped", status=None)
+        session.update(state="stopped", status=None, pid=None)
     if kind == "resume" and "woke session " + session["id"] in text:
-        session.update(state="working", status="busy")
+        session.update(state="working", status="busy", pid=5151)
 if kind in ("stop", "resume"):
     listing.write_text(json.dumps(sessions))
 sys.exit(1 if text.startswith("exit ") else 0)
@@ -304,7 +307,7 @@ class Evening(Setup):
 
     def worker(self, session_id=WORKER, **more):
         return {"id": session_id[:8], "sessionId": session_id, "name": "pilot-login", "kind": "background",
-                "cwd": str(self.ws), "startedAt": 1000, "state": "working", "status": "idle", **more}
+                "cwd": str(self.ws), "startedAt": 1000, "state": "working", "status": "idle", "pid": 5151, **more}
 
     def list(self, *sessions):
         """List the pilot and `sessions`."""
@@ -392,6 +395,7 @@ def test_a_fresh_pause_holds_the_run_and_a_stale_one_does_not(evening):
 
 
 def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
+    (evening.dir / "watcher.lock").touch()
     before = evening.files()
     assert evening.run(RESET - 1) == 0
     assert (evening.files(), evening.calls()) == (before, [])
@@ -407,15 +411,16 @@ def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
     after = evening.files()
     assert json.loads(after.pop("keeper.json")) == {
         "resumes": {WORKER: {"resets_at": RESET, "failures": 0, "woke_at": RESET}}, "copies": [],
-        "not_busy": 0, "no_watcher": 0,
+        "not_busy": 0, "no_watcher": 0, "wake": None,
     }
     assert after == before
     evening.run(RESET + 600)
     assert evening.commands() == []
 
 
-def test_a_stopped_worker_is_resumed_without_a_stop(evening):
-    evening.list(evening.worker(state="stopped", status=None))
+@pytest.mark.parametrize("state", ["stopped", "done", "blocked"])
+def test_a_worker_with_no_pid_is_resumed_without_a_stop_or_a_wait(evening, state):
+    evening.list(evening.worker(state=state, status=None, pid=None))
     evening.run()
     assert evening.commands() == [resume(evening)]
 
@@ -455,7 +460,7 @@ def test_a_copy_is_stopped_and_ignored_and_3_failures_give_one_line(evening):
     assert evening.record()["copies"] == ["abcdef12"]
     copy = evening.worker("abcdef12-0000-0000-0000-000000000000", startedAt=2000)
     evening.cut(copy["sessionId"])
-    evening.list(evening.worker(state="stopped", status=None), copy)
+    evening.list(evening.worker(state="stopped", status=None, pid=None), copy)
     for minute, stops in ((1, [["stop", "abcdef12"]]), (2, [])):
         assert evening.poll() == []
         evening.run(RESET + 60 * minute)
@@ -472,10 +477,22 @@ def test_a_copy_whose_first_stop_failed_is_stopped_on_the_next_run(evening):
     evening.run()
     assert evening.commands() == [STOP, WAIT, resume(evening), ["stop", "abcdef12"]]
     copy = evening.worker("abcdef12-0000-0000-0000-000000000000", startedAt=2000, status="busy")
-    evening.list(evening.worker(state="stopped", status=None), copy)
+    evening.list(evening.worker(state="stopped", status=None, pid=None), copy)
     evening.run(RESET + 60)
     assert evening.commands() == [["stop", "abcdef12"], resume(evening)]
     evening.run(RESET + 120)
+    assert evening.commands() == []
+
+
+@pytest.mark.parametrize("copy", [
+    {"kind": "interactive", "state": None}, {"state": "done", "pid": None}, {"state": "blocked", "pid": None},
+])
+def test_an_interactive_or_an_ended_copy_gets_no_stop(evening, copy):
+    evening.answers(resume=[COPY, "woke session 11111111"])
+    evening.run()
+    evening.calls()
+    evening.list(evening.worker(status="busy"), evening.worker("abcdef12-0000-0000-0000-000000000000", **copy))
+    evening.run(RESET + 60)
     assert evening.commands() == []
 
 
@@ -639,3 +656,148 @@ def test_a_busy_pilot_or_a_failed_read_gives_no_poll_and_starts_the_count_again(
     assert not (evening.dir / "watcher-state.json").exists()
     evening.run(RESET + 300)
     assert len(evening.inbox()) == 1
+
+
+NEWS = "session pilot-login is done"
+SEND = ["--model", "haiku", "--no-session-persistence", "--allowedTools", "SendMessage,ListAgents"]
+
+
+@pytest.fixture
+def news(evening):
+    """An evening with an idle pilot, no order, no timer and one line in inbox.txt."""
+    evening.rest()
+    (evening.dir / "timers.md").unlink()
+    (evening.dir / "inbox.txt").write_text(NEWS + "\n")
+    return evening
+
+
+def wakes(evening, *minutes):
+    """The minutes after RESET, of `minutes`, whose run sent a wake."""
+    found = []
+    for minute in minutes:
+        evening.run(RESET + 60 * minute)
+        found += [minute for command in evening.commands() if command[0] == "-p"]
+    return found
+
+
+def answer(evening, minute, **more):
+    """Write the pilot's last assistant line, `minute` minutes after RESET, in the transcript's own time format."""
+    at = datetime.fromtimestamp(RESET + 60 * minute, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    line = {"type": "assistant", "timestamp": at, **more}
+    (evening.config / "projects" / "x" / f"{PILOT}.jsonl").write_text(json.dumps(line) + "\n")
+
+
+@pytest.mark.parametrize("name", ["inbox.txt", "inbox.taken"])
+def test_waiting_news_wakes_an_idle_pilot_on_the_second_run(news, name):
+    (news.dir / "inbox.txt").rename(news.dir / name)
+    news.run()
+    assert news.calls() == []
+    news.run(RESET + 60)
+    call, = news.calls()
+    prompt = call["args"][1]
+    assert call["args"] == ["-p", prompt, *SEND]
+    assert "`uds:/tmp/cc-socks/4242.sock`" in prompt
+    assert "`ease pilot backstop tick: run the pilot's wake steps`" in prompt
+    assert call["env"]["CLAUDE_CONFIG_DIR"] == str(news.config)
+    assert "CLAUDE_CODE_SESSION_ID" not in call["env"] and "CLAUDECODE" not in call["env"]
+    assert os.path.realpath(call["cwd"]) == os.path.realpath(news.ws)
+    assert news.record()["wake"] == {
+        "session": PILOT, "lines": [NEWS], "tried_at": RESET + 60, "sent": True, "completed": 0,
+        "fresh": False, "quiet": False,
+    }
+
+
+def test_a_wake_is_repeated_after_5_minutes_and_not_sooner(news):
+    assert wakes(news, *range(12)) == [1, 6, 11]
+
+
+@pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
+def test_an_account_wide_cut_delays_the_wake_until_its_reset(news, kind):
+    news.cut(PILOT, kind, RESET + 180)
+    assert wakes(news, 0, 1, 2) == []
+    news.run(RESET + 179)
+    assert news.commands() == []
+    assert wakes(news, 3) == [3]
+
+
+def test_no_news_gives_no_wake_and_clears_the_record(news):
+    assert wakes(news, 0, 1) == [1]
+    (news.dir / "inbox.txt").write_text("\n  \n")
+    assert wakes(news, 2, 7) == []
+    assert news.record()["wake"] is None
+
+
+@pytest.mark.parametrize("pilot", [{"status": "busy"}, {"pid": None}])
+def test_a_busy_or_a_closed_pilot_gives_no_wake(news, pilot):
+    news.pilot.update(pilot)
+    news.list()
+    assert wakes(news, *range(8)) == []
+
+
+def test_a_busy_run_starts_the_two_runs_again(news):
+    news.run()
+    news.pilot["status"] = "busy"
+    news.list()
+    news.run(RESET + 60)
+    news.pilot["status"] = "idle"
+    news.list()
+    assert wakes(news, 2, 3) == [3]
+
+
+def test_a_wake_the_pilot_answered_is_completed(news):
+    assert wakes(news, 0, 1) == [1]
+    answer(news, 2)
+    assert wakes(news, 6) == [6]
+    assert news.record()["wake"]["completed"] == 1
+    # No answer since the second wake.
+    assert wakes(news, 11) == [11]
+    assert news.record()["wake"]["completed"] == 1
+
+
+def test_a_cut_wake_is_not_completed(news):
+    assert wakes(news, 0, 1) == [1]
+    answer(news, 2, isApiErrorMessage=True, error="rate_limit",
+           quotaLimits={"resetsAt": RESET + 600, "rateLimitType": "five_hour"})
+    assert wakes(news, *range(2, 11)) == [10]
+    assert news.record()["wake"]["completed"] == 0
+
+
+@pytest.mark.parametrize("text", ["exit 1", "exit SENT", "Not sent. The exact error was SENT", "", "hang SENT"])
+def test_a_failed_wake_is_not_completed_and_is_tried_again_after_5_minutes(news, monkeypatch, text):
+    news.answers(prompt=[text])
+    news.run()
+    with monkeypatch.context() as patch:
+        if text.startswith("hang "):
+            patch.setattr(news.keeper, "CLAUDE_TIMEOUT", 1)
+        assert wakes(news, 1) == [1]
+    assert news.record()["wake"]["sent"] is False
+    answer(news, 2)
+    news.answers()
+    assert wakes(news, 2, 5, 6) == [6]
+    assert news.record()["wake"]["completed"] == 0
+
+
+@pytest.mark.parametrize("line, completed", [("another line", 0), (NEWS, 0), (None, 2)])
+def test_a_new_line_starts_the_completed_count_again(news, line, completed):
+    keeper = {"wake": {"session": PILOT, "lines": [NEWS], "tried_at": RESET, "sent": True, "completed": 1,
+                       "fresh": True, "quiet": True}}
+    (news.dir / "keeper.json").write_text(json.dumps(keeper))
+    answer(news, 1)
+    # A take that moves the known line to inbox.taken brings no new line.
+    (news.dir / "inbox.txt").rename(news.dir / "inbox.taken")
+    if line:
+        (news.dir / "inbox.txt").write_text(line + "\n")
+    assert wakes(news, 4, 5) == [5]
+    record = news.record()["wake"]
+    assert (record["completed"], record["fresh"], record["quiet"]) == (completed, not line, not line)
+
+
+def test_another_pilot_starts_a_new_record(news):
+    assert wakes(news, 0, 1) == [1]
+    news.pilot = news.worker(OTHER, kind="interactive", pid=4343)
+    news.list()
+    (news.dir / "pilot.session").write_text(OTHER + "\n")
+    news.run(RESET + 120)
+    call, = news.commands()
+    assert "uds:/tmp/cc-socks/4343.sock" in call[1]
+    assert news.record()["wake"]["session"] == OTHER
