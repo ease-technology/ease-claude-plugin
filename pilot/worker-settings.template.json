@@ -4,7 +4,7 @@
       {
         "matcher": "*",
         "hooks": [
-          {"type": "command", "command": "guard=$(python3 -c 'import json, os; print(json.load(open(os.path.expanduser(\"~/.claude-ease/plugins/installed_plugins.json\")))[\"plugins\"][\"ease@ease-technology\"][0][\"installPath\"] + \"/pilot/guard.py\")') && python3 \"$guard\" --config ~/ease/.ease-context/pilot/workspaces.json --approvals ~/ease/.ease-context/pilot/approvals.json || exit 2"}
+          {"type": "command", "command": "guard=$(python3 -I -c 'import json, os; print(next(e for e in json.load(open(os.path.expanduser(\"~/.claude-ease/plugins/installed_plugins.json\")))[\"plugins\"][\"ease@ease-technology\"] if e[\"scope\"] == \"user\")[\"installPath\"] + \"/pilot/guard.py\")') && python3 \"$guard\" --config ~/ease/.ease-context/pilot/workspaces.json --approvals ~/ease/.ease-context/pilot/approvals.json || exit 2"}
         ]
       }
     ]

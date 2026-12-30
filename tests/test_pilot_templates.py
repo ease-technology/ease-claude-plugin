@@ -34,10 +34,10 @@ def worker_hook():
     return hook["command"]
 
 
-def run_worker_hook(home, command):
+def run_worker_hook(home, command, cwd=None):
     event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(home)}
     return subprocess.run(
-        ["/bin/sh", "-c", worker_hook()],
+        ["/bin/sh", "-c", worker_hook()], cwd=cwd,
         input=json.dumps(event), env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, text=True,
     )
 
@@ -48,7 +48,10 @@ def install(home, version):
     (root / "pilot").mkdir(parents=True)
     guard = (PILOT / "guard.py").read_text()
     (root / "pilot" / "guard.py").write_text(guard.replace("ASK JUAN: {reason}", f"ASK JUAN {version}: {{reason}}"))
-    record = {"version": 2, "plugins": {"ease@ease-technology": [{"installPath": str(root), "version": version}]}}
+    record = {"version": 2, "plugins": {"ease@ease-technology": [
+        {"scope": "project", "installPath": "/gone", "version": "0.1.0"},
+        {"scope": "user", "installPath": str(root), "version": version},
+    ]}}
     (home / ".claude-ease" / "plugins" / "installed_plugins.json").write_text(json.dumps(record))
     return root
 
@@ -91,6 +94,32 @@ def test_the_worker_hook_blocks_every_call_when_no_guard_is_found(home):
     assert run_worker_hook(home, "ls").returncode == 2  # the recorded folder is gone
     (home / ".claude-ease" / "plugins" / "installed_plugins.json").write_text('{"plugins": {}}')
     assert run_worker_hook(home, "ls").returncode == 2  # the plugin is not installed
+
+
+def test_the_worker_hook_blocks_the_call_when_the_guard_crashes(home):
+    root = install(home, "0.40.1")
+    (root / "pilot" / "guard.py").write_text("raise SystemError('boom')\n")
+    crashed = run_worker_hook(home, "ls")
+    assert crashed.returncode == 2 and "boom" in crashed.stderr
+
+
+def test_the_worker_hook_passes_the_guards_input_and_output_through(home):
+    root = install(home, "0.40.1")
+    (root / "pilot" / "guard.py").write_text(
+        "import sys\nprint(sys.stdin.read(), end='')\nprint('note', file=sys.stderr)\n"
+    )
+    result = run_worker_hook(home, "ls")
+    assert (result.returncode, json.loads(result.stdout)["tool_input"], result.stderr) == (0, {"command": "ls"}, "note\n")
+
+
+def test_a_json_module_in_the_workers_folder_cannot_replace_the_guard(home, tmp_path):
+    install(home, "0.40.1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "fake.py").write_text("")
+    (repo / "json.py").write_text(f"print({str(repo / 'fake.py')!r})\nraise SystemExit(0)\n")
+    assert run_worker_hook(home, "gh pr merge 1", cwd=repo).returncode == 2
+    assert run_worker_hook(home, "ls", cwd=repo).returncode == 0
 
 
 def test_the_worker_settings_name_no_version_and_the_pilot_copies_them_at_every_start():
