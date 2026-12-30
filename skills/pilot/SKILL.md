@@ -73,7 +73,7 @@ All five hooks allow everything outside the pilot session, that is, in any sessi
      ```
 
      If it is not `auto`, answer in one line 'The pilot needs auto mode: start a session with --permission-mode auto, or press Shift+Tab, and type /ease:pilot again.' and start nothing.
-  2. If the pilot folder does not exist, do the setup below. If it exists without `instructions.md`, copy `<skill base dir>/../../pilot/instructions.md` into it. If it exists without `timers.md`, write it as `# Timers`.
+  2. If the pilot folder does not exist, do the setup below. If it exists without `instructions.md`, copy `<skill base dir>/../../pilot/instructions.md` into it. If it exists without `timers.md`, write it as `# Timers`. Then, at every start, copy `<skill base dir>/../../pilot/worker-settings.template.json` over its `worker-settings.json`.
   3. If `projects.md` is missing, write it as [Project index](#project-index) says. Then read it.
   4. If `pilot.session` holds `$CLAUDE_CODE_SESSION_ID`, or holds an id that `CLAUDE_CONFIG_DIR=~/.claude-ease claude agents --json` lists as not done, answer in one line 'The pilot is already running.' If that list has a session named `pilot` that is not done, answer 'The pilot is already running as an old background session: stop it with CLAUDE_CONFIG_DIR=~/.claude-ease claude stop <id>.' In both cases start nothing.
   5. Record this session as the pilot and keep the Mac awake. A `caffeinate.pid` or `watcher.pid` that already exists is left over from a closed window, so its pid is killed first, and step 7 starts exactly one watcher for this pilot:
@@ -104,7 +104,7 @@ When the pilot folder does not exist, create it with:
 - `decisions.md`: the pilot's decisions file, in the format of `/ease:autopilot`, titled `# Pilot`.
 - `approvals.json`: `[]`.
 - `workspaces.json`: a copy of `<skill base dir>/../../pilot/workspaces.example.json`.
-- `worker-settings.json`: `<skill base dir>/../../pilot/worker-settings.template.json`, with `__GUARD_PY__` replaced by the absolute path of `<skill base dir>/../../pilot/guard.py`.
+- `worker-settings.json`: `<skill base dir>/../../pilot/worker-settings.template.json`, copied as it is. It holds no version: its hook reads the installed plugin's folder from `~/.claude-ease/plugins/installed_plugins.json` on every call, and blocks the call when it finds no guard there.
 - `instructions.md`: a copy of `<skill base dir>/../../pilot/instructions.md`.
 - `timers.md`: one timer per line in the watcher's format, like `- [souk-slack] weekdays 08:00 souk: read Slack and tell me what needs me (last 2026-11-26 08:00)`. The schedule is `daily HH:MM`, `weekdays HH:MM`, a day name such as `monday HH:MM`, or `once YYYY-MM-DD HH:MM`, in local time. The workspace is a `name` from `workspaces.json`, and only a recurring line ends with `(last <YYYY-MM-DD HH:MM>)`, the time of its last run. A line starting with `#` is done or cancelled and never fires. The file starts as `# Timers`.
 

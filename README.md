@@ -184,7 +184,7 @@ The pilot and every worker run with a guard, a PreToolUse hook (`pilot/guard.py`
 
 When you say yes to an entry, the pilot adds the exact command to `approvals.json` and tells the worker that asked to run it; the worker's guard lets it through once. The pilot never runs it itself: its own guard does not read `approvals.json`.
 
-Workers get the guard from `~/ease/.ease-context/pilot/worker-settings.json`, and the pilot from the hook in the pilot skill's frontmatter, which stays registered in that window until it closes. The guard is never in a repo's settings.
+Workers get the guard from `~/ease/.ease-context/pilot/worker-settings.json`, and the pilot from the hook in the pilot skill's frontmatter, which stays registered in that window until it closes. The workers' file names no plugin version: its hook finds the installed plugin on every call, so a plugin update needs no edit there, and a call is blocked when no guard is found. `/ease:pilot` copies the file from the plugin at every start. The guard is never in a repo's settings.
 
 ## Change the plugin
 
