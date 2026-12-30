@@ -10,14 +10,26 @@ so a plugin update needs no plist edit.
 
 off unloads the agent and deletes the plist. It exits 1 with one line when the agent is still loaded.
 
-run is one keeper run, which launchd starts. It does nothing when <dir>/pilot.session is missing or empty.
-An error is printed with its time and traceback and exits 1; launchd sends all output to <dir>/keeper.log.
+run is one keeper run, which launchd starts. It does nothing when <dir>/pilot.session is missing or empty, or
+while <dir>/watcher.pause is fresh, and it checks both again before every command that changes a session. It
+has a worker part and a pilot part, and an error in one does not stop the other. An error is printed with its
+time and traceback and exits 1; launchd sends all output to <dir>/keeper.log.
+
+The worker part resumes each limited worker, as watcher.py defines it, once the resetsAt of its cut has
+passed. It stops the worker first unless it is listed as stopped, because resuming a running session starts a
+copy. The resume worked when claude prints `woke session <id>`; the worker is then left alone for 5 minutes,
+and being on the same cut after that is a failure. Any other output, an error or a timeout is a failure too,
+and a copy it started is recorded and stopped. A failure is tried again, on a later run when the command
+itself failed, until the third one for the same resetsAt; the watcher's poll then reports the worker. The
+record is <dir>/keeper.json, whose shape is in watcher.py.
 
 Standard library only, and valid on Python 3.9.
 """
 import argparse
+import json
 import os
 import plistlib
+import re
 import shlex
 import signal
 import subprocess
@@ -26,10 +38,21 @@ import time
 import traceback
 from datetime import datetime
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import watcher  # noqa: E402
+
 LABEL = "technology.ease.pilot-keeper"
 INSTALLED = "~/.claude-ease/plugins/installed_plugins.json"
 INTERVAL = 60
 TRIES = 5  # launchd can still be unloading the agent when bootout returns, so on and off try again each second
+CLAUDE_TIMEOUT = 60
+STOP_WAIT = 10  # a stop finishes after `claude stop` returns
+WOKE_WAIT = 5 * 60
+GO_ON = (
+    "A usage limit cut this session, and that limit has now reset. Go on with your order from where you stopped: "
+    "check what the interrupted step left behind, finish that step, and continue."
+)
+SHORT_ID = re.compile(r"(?<![\w/-])([0-9a-f]{8})(?:-[0-9a-f]{4}){0,3}(?:-[0-9a-f]{12})?(?![\w/-])")
 FIND_KEEPER = (
     "import json, sys; "
     'print(next(e for e in json.load(open(sys.argv[1]))["plugins"]["ease@ease-technology"] if e["scope"] == "user")'
@@ -126,10 +149,105 @@ def pilot_session(folder):
         return ""
 
 
-def run(folder):
-    """One keeper run."""
-    if not pilot_session(folder):
+def log(text):
+    print(f"{datetime.now().isoformat(timespec='seconds')} {text}", file=sys.stderr)
+
+
+def may_act(folder):
+    """True while there is a pilot and it has not paused the watcher."""
+    return bool(pilot_session(folder)) and watcher.paused(folder) is None
+
+
+def claude(cwd, config_dir, *args):
+    """Run one claude command. Returns whether it exited 0 in time, and what it printed.
+
+    The environment is only what the login needs, because other Claude variables make a resume start a copy."""
+    env = {name: os.environ[name] for name in ("HOME", "PATH", "USER", "LOGNAME") if name in os.environ}
+    env["CLAUDE_CONFIG_DIR"] = os.path.abspath(config_dir)
+    try:
+        result = subprocess.run(
+            ["claude", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLAUDE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        log(f"claude {args[0]} timed out")
+        return False, (error.output or b"").decode(errors="replace")
+    except OSError as error:
+        log(f"claude {args[0]} did not run: {error}")
+        return False, ""
+    return result.returncode == 0, result.stdout.decode(errors="replace")
+
+
+def resume_worker(folder, worker, known, now, wait):
+    """Resume one limited worker whose limit has reset. `known` holds the short ids of the listed sessions."""
+    session_id, cwd, config_dir = worker["sessionId"], worker["cwd"], worker["config_dir"]
+    short_id, name = worker.get("id") or session_id[:8], worker.get("name") or "worker"
+    keeper = watcher.load_keeper(folder)
+    record = keeper["resumes"].get(session_id)
+    if not record or record["resets_at"] != worker["resetsAt"]:
+        record = {"resets_at": worker["resetsAt"], "failures": 0, "woke_at": None}
+    keeper["resumes"][session_id] = record
+
+    woke_at = record["woke_at"]
+    if (woke_at is not None and now - woke_at < WOKE_WAIT) or not may_act(folder):
         return
+    if woke_at is not None:
+        record.update(failures=record["failures"] + 1, woke_at=None)
+        watcher.save(folder, keeper, "keeper.json")
+        log(f"{name} ({session_id}) is still on the same cut after its resume")
+        if watcher.gave_up(keeper, session_id, worker["resetsAt"]):
+            return
+
+    if worker.get("state") != "stopped":
+        claude(cwd, config_dir, "stop", short_id)
+        wait(STOP_WAIT)
+    if not may_act(folder):
+        return
+    ok, output = claude(cwd, config_dir, "--bg", "--resume", session_id, GO_ON)
+    own = {short_id, session_id[:8]}
+    copies = []
+    if ok and any(f"woke session {short}" in output for short in own):
+        record["woke_at"] = now
+    else:
+        record["failures"] += 1
+        copies = sorted(set(SHORT_ID.findall(output)) - own - known)
+        keeper["copies"] += [copy for copy in copies if copy not in keeper["copies"]]
+        log(f"{name} ({session_id}) was not resumed: {' '.join(output.split())}")
+    watcher.save(folder, keeper, "keeper.json")
+    for copy in copies:
+        if may_act(folder):
+            claude(cwd, config_dir, "stop", copy)
+
+
+def resume_workers(folder, now, wait):
+    """The worker part of a run."""
+    workspaces = json.loads(watcher.read(os.path.join(folder, "workspaces.json")))["workspaces"]
+    config_dirs = [os.path.expanduser(workspace["config_dir"]) for workspace in workspaces]
+    listed = [(config_dir, s) for config_dir in config_dirs for s in watcher.listed_sessions(config_dir)]
+    known = {short for _, s in listed for short in (s.get("id"), s["sessionId"][:8])}
+    orders = watcher.read(os.path.join(folder, "orders.md"))
+    for worker in watcher.limited_workers(orders, listed, watcher.load_keeper(folder)):
+        if worker["resetsAt"] <= now:
+            resume_worker(folder, worker, known, now, wait)
+
+
+def tend_pilot(folder, now, wait):
+    """The pilot part of a run. It has nothing to do yet."""
+
+
+def run(folder, now=None, wait=time.sleep):
+    """One keeper run at `now`, in epoch seconds. Returns the exit code."""
+    if not may_act(folder):
+        return 0
+    now = time.time() if now is None else now
+    code = 0
+    for part in (resume_workers, tend_pilot):
+        try:
+            part(folder, now, wait)
+        except Exception:
+            log(f"keeper run failed\n{traceback.format_exc()}")
+            code = 1
+    return code
 
 
 def terminate(signum, frame):
@@ -153,11 +271,10 @@ def main():
         return off(options.label)
     signal.signal(signal.SIGTERM, terminate)
     try:
-        run(folder)
+        return run(folder)
     except Exception:
-        print(f"{datetime.now().isoformat(timespec='seconds')} keeper run failed\n{traceback.format_exc()}", file=sys.stderr)
+        log(f"keeper run failed\n{traceback.format_exc()}")
         return 1
-    return 0
 
 
 if __name__ == "__main__":

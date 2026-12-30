@@ -2,9 +2,12 @@ import importlib.util
 import json
 import os
 import plistlib
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -37,6 +40,41 @@ elif command == "bootstrap":
 elif command == "print":
     sys.exit(0 if target in loaded else 113)
 store.write_text(json.dumps(loaded))
+"""
+
+# Logs each call to calls.jsonl next to it. What it prints is the next text of its kind in answers.json, where
+# the last text of a kind repeats and a text starting with `exit ` or `hang ` also fails or never ends. The
+# kinds are agents, stop, resume (--bg --resume), start (--bg -n) and prompt (-p). It lists the sessions of
+# $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped and a wake marks it busy.
+FAKE_CLAUDE = """#!{python}
+import json, os, pathlib, sys, time
+
+args = sys.argv[1:]
+folder = pathlib.Path(__file__).parent
+kind = {{"--resume": "resume", "-n": "start"}}[args[1]] if args[0] == "--bg" else args[0].replace("-p", "prompt")
+if kind != "agents":
+    with open(folder / "calls.jsonl", "a") as file:
+        file.write(json.dumps({{"args": args, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+listing = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents.json"
+sessions = json.loads(listing.read_text())
+defaults = {{"agents": json.dumps(sessions), "resume": "woke session " + args[-2][:8] if len(args) > 1 else ""}}
+answers = json.loads((folder / "answers.json").read_text())
+texts = answers.get(kind) or [defaults.get(kind, "")]
+if len(texts) > 1:
+    answers[kind] = texts[1:]
+    (folder / "answers.json").write_text(json.dumps(answers))
+text = texts[0]
+print(text, flush=True)
+if text.startswith("hang "):
+    time.sleep(30)
+for session in sessions:
+    if kind == "stop" and session["id"] == args[1]:
+        session.update(state="stopped", status=None)
+    if kind == "resume" and "woke session " + session["id"] in text:
+        session.update(state="working", status="busy")
+if kind in ("stop", "resume"):
+    listing.write_text(json.dumps(sessions))
+sys.exit(1 if text.startswith("exit ") else 0)
 """
 
 
@@ -85,6 +123,13 @@ class Setup:
         agent = self.agent()
         env = {"HOME": str(self.home), **agent["EnvironmentVariables"]}
         return subprocess.run(agent["ProgramArguments"], cwd="/", env=env, capture_output=True, text=True)
+
+
+def load_keeper():
+    spec = importlib.util.spec_from_file_location("keeper", KEEPER)
+    keeper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(keeper)
+    return keeper
 
 
 @pytest.fixture
@@ -177,6 +222,8 @@ def test_a_missing_plugin_is_an_error_on_stderr(setup):
 
 def test_a_raised_error_is_on_stderr_with_its_time(setup):
     setup.install("1", KEEPER.read_text())
+    for name in ("watcher.py", "outbox.py"):
+        shutil.copy(KEEPER.parent / name, setup.root / "plugins" / "1" / "pilot")
     setup.keeper("on")
     before = setup.plist.read_bytes()
     (setup.dir / "pilot.session").mkdir()
@@ -193,6 +240,7 @@ def test_a_raised_error_is_on_stderr_with_its_time(setup):
 def test_run_is_silent_and_changes_nothing(setup, content):
     if content is not None:
         (setup.dir / "pilot.session").write_text(content)
+    (setup.dir / "workspaces.json").write_text('{"workspaces": []}')
     before = sorted(setup.dir.iterdir())
     result = setup.keeper("run")
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
@@ -200,9 +248,7 @@ def test_run_is_silent_and_changes_nothing(setup, content):
 
 
 def test_sigterm_kills_the_command_in_flight(setup, monkeypatch):
-    spec = importlib.util.spec_from_file_location("keeper", KEEPER)
-    keeper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(keeper)
+    keeper = load_keeper()
     pid_file = setup.root / "child.pid"
     child = f"echo $$ > '{pid_file}'; sleep 0.5; kill -TERM {os.getpid()}; exec sleep 30"
     monkeypatch.setattr(keeper, "run", lambda folder: subprocess.run(["/bin/sh", "-c", child]))
@@ -216,3 +262,267 @@ def test_sigterm_kills_the_command_in_flight(setup, monkeypatch):
     assert stopped.value.code == 128 + signal.SIGTERM
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+PILOT = "99999999-9999-9999-9999-999999999999"
+WORKER = "11111111-1111-1111-1111-111111111111"
+OTHER = "22222222-2222-2222-2222-222222222222"
+RESET = 1798570800
+COPY = "note: session 11111111 is already running in the background, so this started a copy as abcdef12."
+ORDERS = "# Orders\n## 1. Login page\n- [login] ws: build the login page\n"
+
+
+class Evening(Setup):
+    """A pilot folder with one workspace and one order, whose worker a 5-hour limit cut, on a set clock."""
+
+    def __init__(self, root, monkeypatch):
+        super().__init__(root)
+        self.keeper = load_keeper()
+        self.config = self.home / "config"
+        self.ws = self.home / "ws"
+        for folder in (self.config / "projects" / "x", self.ws):
+            folder.mkdir(parents=True)
+        script = self.bin / "claude"
+        script.write_text(FAKE_CLAUDE.format(python=sys.executable))
+        script.chmod(0o755)
+        self.answers()
+        workspace = {"name": "ws", "path": str(self.ws), "config_dir": "~/config"}
+        (self.dir / "workspaces.json").write_text(json.dumps({"workspaces": [workspace]}))
+        (self.dir / "pilot.session").write_text(PILOT + "\n")
+        (self.dir / "orders.md").write_text(ORDERS)
+        self.list(self.worker())
+        self.cut(WORKER)
+        self.clean = {**self.env, "USER": "juan", "LOGNAME": "juan"}
+        for name, value in {**self.clean, "CLAUDE_CODE_SESSION_ID": PILOT, "CLAUDECODE": "1"}.items():
+            monkeypatch.setenv(name, value)
+
+    def answers(self, **texts):
+        (self.bin / "answers.json").write_text(json.dumps(texts))
+
+    def worker(self, session_id=WORKER, **more):
+        return {"id": session_id[:8], "sessionId": session_id, "name": "pilot-login", "kind": "background",
+                "cwd": str(self.ws), "startedAt": 1000, "state": "working", "status": "idle", **more}
+
+    def list(self, *sessions):
+        (self.config / "agents.json").write_text(json.dumps(sessions))
+
+    def cut(self, session_id, kind="five_hour", resets_at=RESET):
+        line = {"type": "assistant", "error": "rate_limit", "isApiErrorMessage": True,
+                "quotaLimits": {"resetsAt": resets_at, "rateLimitType": kind}}
+        (self.config / "projects" / "x" / f"{session_id}.jsonl").write_text(json.dumps(line) + "\n")
+
+    def wait(self, seconds):
+        with open(self.bin / "calls.jsonl", "a") as file:
+            file.write(json.dumps({"args": ["wait", seconds]}) + "\n")
+
+    def run(self, now=RESET):
+        return self.keeper.run(str(self.dir), now, self.wait)
+
+    def calls(self):
+        """The claude commands and the waits since the last look, listings aside."""
+        path = self.bin / "calls.jsonl"
+        found = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        path.unlink(missing_ok=True)
+        return found
+
+    def commands(self):
+        return [call["args"] for call in self.calls()]
+
+    def record(self):
+        return json.loads((self.dir / "keeper.json").read_text())
+
+    def files(self):
+        return {path.name: path.read_bytes() for path in self.dir.iterdir()}
+
+    def poll(self):
+        """One watcher poll. Returns every inbox line so far."""
+        self.keeper.watcher.poll_once(str(self.dir), set())
+        path = self.dir / "inbox.txt"
+        return path.read_text().splitlines() if path.exists() else []
+
+
+@pytest.fixture
+def evening(tmp_path, monkeypatch):
+    return Evening(tmp_path, monkeypatch)
+
+
+def resume(evening, session_id=WORKER):
+    return ["--bg", "--resume", session_id, evening.keeper.GO_ON]
+
+
+STOP = ["stop", WORKER[:8]]
+WAIT = ["wait", 10]
+
+
+@pytest.mark.parametrize("session", [None, "", "\n"])
+def test_with_no_pilot_a_run_changes_nothing(evening, session):
+    (evening.dir / "pilot.session").unlink()
+    if session is not None:
+        (evening.dir / "pilot.session").write_text(session)
+    before = evening.files()
+    assert evening.run() == 0
+    assert (evening.files(), evening.calls()) == (before, [])
+
+
+def test_a_fresh_pause_holds_the_run_and_a_stale_one_does_not(evening):
+    pause = evening.dir / "watcher.pause"
+    pause.write_text(WORKER + "\n")
+    before = evening.files()
+    assert evening.run() == 0
+    assert (evening.files(), evening.calls()) == (before, [])
+    old = time.time() - 301
+    os.utime(pause, (old, old))
+    evening.run()
+    assert evening.commands() == [STOP, WAIT, resume(evening)]
+
+
+def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
+    before = evening.files()
+    assert evening.run(RESET - 1) == 0
+    assert (evening.files(), evening.calls()) == (before, [])
+    assert evening.run(RESET) == 0
+    calls = evening.calls()
+    assert [call["args"] for call in calls] == [STOP, WAIT, resume(evening)]
+    for call in (calls[0], calls[2]):
+        added_by_the_system = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+        env = {name: value for name, value in call["env"].items() if name not in added_by_the_system}
+        assert env == {**evening.clean, "CLAUDE_CONFIG_DIR": str(evening.config)}
+        assert os.path.realpath(call["cwd"]) == os.path.realpath(evening.ws)
+    # Only the keeper's own record is new: no decision and no restart count.
+    after = evening.files()
+    assert json.loads(after.pop("keeper.json")) == {
+        "resumes": {WORKER: {"resets_at": RESET, "failures": 0, "woke_at": RESET}}, "copies": [],
+    }
+    assert after == before
+    evening.run(RESET + 600)
+    assert evening.commands() == []
+
+
+def test_a_stopped_worker_is_resumed_without_a_stop(evening):
+    evening.list(evening.worker(state="stopped", status=None))
+    evening.run()
+    assert evening.commands() == [resume(evening)]
+
+
+def test_a_woken_worker_is_left_alone_for_5_minutes_then_counts_a_failure(evening):
+    evening.run()
+    evening.list(evening.worker())  # listed as before, and its transcript still ends in the cut
+    evening.calls()
+    evening.run(RESET + 299)
+    assert evening.commands() == []
+    evening.run(RESET + 300)
+    assert evening.commands() == [STOP, WAIT, resume(evening)]
+    assert evening.record()["resumes"][WORKER] == {"resets_at": RESET, "failures": 1, "woke_at": RESET + 300}
+
+
+def test_a_new_reset_starts_from_0_failures(evening):
+    evening.answers(resume=["exit 1", "exit 1", "woke session 11111111"])
+    for minute in range(3):
+        evening.run(RESET + 60 * minute)
+    evening.calls()
+    evening.cut(WORKER, resets_at=RESET + 18000)
+    evening.list(evening.worker())
+    evening.run(RESET + 17999)
+    assert evening.commands() == []
+    evening.run(RESET + 18000)
+    assert evening.commands() == [STOP, WAIT, resume(evening)]
+    assert evening.record()["resumes"][WORKER]["failures"] == 0
+
+
+def test_a_copy_is_stopped_and_ignored_and_3_failures_give_one_line(evening):
+    evening.list(evening.worker(status="busy"))
+    assert evening.poll() == []
+    evening.list(evening.worker())
+    evening.answers(resume=[COPY, "Not logged in"])
+    evening.run()
+    assert evening.commands() == [STOP, WAIT, resume(evening), ["stop", "abcdef12"]]
+    assert evening.record()["copies"] == ["abcdef12"]
+    copy = evening.worker("abcdef12-0000-0000-0000-000000000000", startedAt=2000)
+    evening.cut(copy["sessionId"])
+    evening.list(evening.worker(state="stopped", status=None), copy)
+    for minute in (1, 2):
+        assert evening.poll() == []
+        evening.run(RESET + 60 * minute)
+        assert evening.commands() == [resume(evening)]
+    line = f"session pilot-login ({WORKER}) is stopped: its resume after the limit failed 3 times"
+    assert evening.poll() == [line]
+    evening.run(RESET + 180)
+    assert evening.commands() == []
+    assert [found for found in evening.poll() if found.startswith("session ")] == [line]
+
+
+def test_the_third_failure_after_a_wake_gives_no_other_resume(evening):
+    for minutes in (0, 5, 10):
+        evening.run(RESET + 60 * minutes)
+        assert evening.commands() == [STOP, WAIT, resume(evening)]
+        evening.list(evening.worker())
+    evening.run(RESET + 900)
+    assert evening.commands() == []
+    assert evening.record()["resumes"][WORKER]["failures"] == 3
+
+
+def test_only_a_new_id_is_a_copy(evening):
+    evening.list(evening.worker(), evening.worker(OTHER, name="Juan's own"))
+    evening.answers(resume=[f"exit 22222222 {WORKER} is in /runs/20261230-x, started a copy as abcdef12"])
+    evening.run()
+    assert evening.record()["copies"] == ["abcdef12"]
+    assert evening.commands()[3:] == [["stop", "abcdef12"]]
+
+
+@pytest.mark.parametrize("answer", ["exit woke session 11111111", "hang woke session 11111111", None])
+def test_an_error_or_a_timeout_is_one_failure(evening, monkeypatch, answer):
+    if answer is None:
+        evening.list(evening.worker(cwd=str(evening.root / "gone")))
+    else:
+        monkeypatch.setattr(evening.keeper, "CLAUDE_TIMEOUT", 1)
+        evening.answers(resume=[answer])
+    assert evening.run() == 0
+    assert evening.record()["resumes"][WORKER] == {"resets_at": RESET, "failures": 1, "woke_at": None}
+
+
+@pytest.mark.parametrize("kind, resets_at", [
+    ("seven_day_overage_included", RESET), ("something_new", RESET), ("five_hour", None),
+])
+def test_any_other_cut_gets_no_stop_and_no_resume(evening, kind, resets_at):
+    evening.cut(WORKER, kind, resets_at)
+    evening.run(RESET + 60)
+    assert evening.calls() == []
+
+
+def test_an_interactive_session_or_a_commented_out_order_gets_no_stop_and_no_resume(evening):
+    evening.list(evening.worker(kind="interactive"))
+    evening.run()
+    evening.list(evening.worker())
+    (evening.dir / "orders.md").write_text(ORDERS.replace("- [login]", "# done: - [login]"))
+    evening.run()
+    assert evening.calls() == []
+
+
+@pytest.mark.parametrize("change", ["pause", "stop"])
+def test_a_pause_or_a_pilot_stop_during_the_wait_holds_the_resume(evening, change):
+    def wait(seconds):
+        if change == "pause":
+            (evening.dir / "watcher.pause").touch()
+        else:
+            (evening.dir / "pilot.session").unlink()
+
+    assert evening.keeper.run(str(evening.dir), RESET, wait) == 0
+    assert evening.commands() == [STOP]
+    assert not (evening.dir / "keeper.json").exists()
+
+
+def test_an_error_in_one_part_is_logged_and_the_other_part_still_runs(evening, monkeypatch, capsys):
+    ran = []
+
+    def fail(folder, now, wait):
+        raise ValueError("the worker part broke")
+
+    monkeypatch.setattr(evening.keeper, "tend_pilot", lambda folder, now, wait: ran.append(now))
+    with monkeypatch.context() as patch:
+        patch.setattr(evening.keeper, "resume_workers", fail)
+        assert evening.run() == 1
+    assert ran == [RESET]
+    assert re.match(r"20\S+ keeper run failed\nTraceback[^$]*the worker part broke", capsys.readouterr().err)
+    monkeypatch.setattr(evening.keeper, "tend_pilot", fail)
+    assert evening.run() == 1
+    assert evening.commands() == [STOP, WAIT, resume(evening)]

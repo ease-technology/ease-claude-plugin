@@ -177,10 +177,11 @@ def read(path, default=""):
         return default
 
 
-def save(folder, state):
+def save(folder, state, name="watcher-state.json"):
+    """Write `state` to <folder>/<name> through a temporary file, so a reader never sees half of it."""
     with tempfile.NamedTemporaryFile("w", dir=folder, suffix=".tmp", delete=False) as file:
         json.dump(state, file, indent=2)
-    os.replace(file.name, os.path.join(folder, "watcher-state.json"))
+    os.replace(file.name, os.path.join(folder, name))
 
 
 def read_sessions(config_dir):
