@@ -303,6 +303,22 @@ def test_allows_pilot_commands_with_the_flag(repo, command):
     assert result.stderr == ""
 
 
+def test_allows_the_keeper_commands_as_the_skill_writes_them(repo):
+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", PILOT_SKILL.read_text(), re.DOTALL | re.MULTILINE)
+    commands = [dedent(block).strip() for block in blocks if "keeper.py" in block]
+    assert [command.split()[-1] for command in commands] == ["on", "off"]
+    for command in commands:
+        result = guard(repo, command.replace("<skill base dir>", str(PILOT_SKILL.parent)), allow_pilot=True)
+        assert result.returncode == 0
+        assert json.loads(result.stdout) == PILOT_ALLOW
+
+
+def test_does_not_block_the_wait_for_the_keepers_hand_over(repo):
+    [command] = [line.strip() for line in PILOT_SKILL.read_text().splitlines() if line.strip().startswith("for i in $(seq")]
+    result = guard(repo, command, allow_pilot=True)
+    assert (result.returncode, result.stderr) == (0, "")
+
+
 @pytest.mark.parametrize("model", ["fable", "opus"])
 def test_allows_the_start_command_the_pilot_skill_gives(repo, model):
     blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", PILOT_SKILL.read_text(), re.DOTALL | re.MULTILINE)

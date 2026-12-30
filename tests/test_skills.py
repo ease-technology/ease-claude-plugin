@@ -1,9 +1,12 @@
 """Every skill's SKILL.md has frontmatter the plugin loader can read."""
+import json
+import os
 import pathlib
 import re
 import shlex
+import subprocess
 
-from pilot import outbox
+from pilot import keeper, outbox
 
 SKILLS = pathlib.Path(__file__).parent.parent / "skills"
 INSTRUCTIONS = SKILLS.parent / "pilot" / "instructions.md"
@@ -213,7 +216,7 @@ def test_pilot_skill_names_its_rules():
         "within 60 seconds",
         "handoffs/pilot.md",
         'python3 "<skill base dir>/../../pilot/watcher.py" --dir ~/ease/.ease-context/pilot',
-        "mv ~/ease/.ease-context/pilot/inbox.txt ~/ease/.ease-context/pilot/inbox.taken 2>/dev/null && cat ~/ease/.ease-context/pilot/inbox.taken",
+        "3. Take the inbox with `outbox.py take`",
         "News that comes during a busy wake lands in a new `inbox.txt` and ends the watcher, and the next wake handles it.",
         "survive a watcher restart",
         "A line that starts with `#` is a done or paused order",
@@ -309,6 +312,135 @@ def test_pilot_skill_names_its_rules():
         "draft it with `/ease:message`",
     ):
         assert term in text, term
+
+
+def in_order(text, *terms):
+    """Assert that each term is in the text, after the one before it."""
+    at = 0
+    for term in terms:
+        assert term in text[at:], term
+        at = text.index(term, at) + len(term)
+
+
+def test_pilot_skill_turns_the_keeper_on_and_off():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    starting = text[text.index("## Starting and stopping") : text.index("### Setup")]
+    start, stop = starting.split("- **`/ease:pilot stop`**: ")
+    start, by_keeper = start.split("- **`/ease:pilot keeper`** ")
+    command = 'python3 "<skill base dir>/../../pilot/keeper.py" --dir ~/ease/.ease-context/pilot'
+    in_order(
+        start,
+        "the pilot lasts until `/ease:pilot stop`. Closing the window no longer ends it",
+        "  7. Start the watcher and the backstop loop",
+        "with this command alone in its own call",
+        f"{command} on\n",
+        "  8. Answer in one line",
+        "When the keeper command of step 7 failed, the same line also says 'The keeper did not load, so timers and limited workers are not kept while the pilot is cut.'",
+    )
+    in_order(
+        stop,
+        "with this command alone in its own call",
+        f"{command} off\n",
+        "Then end the backstop loop",
+        'kill "$(cat ~/ease/.ease-context/pilot/watcher.pid)"',
+        "rm -f ",
+        "/taken.turn ",
+        "/pilot.session\n",
+    )
+    in_order(
+        by_keeper,
+        "is sent only by the keeper",
+        "first wait for that",
+        "pilot.session 2>/dev/null)",
+        "When it does not print `handed over`, start nothing, change nothing and end the turn",
+        "then run one wake from [Waking](#waking) in the same turn",
+        "Skip step 4.",
+        "In step 5, never write `pilot.session` and stop no session",
+        "In step 7, start the watcher and the backstop loop, but never run `keeper.py ... on`",
+    )
+    assert "> ~/ease/.ease-context/pilot/pilot.session" not in by_keeper
+    assert command not in by_keeper
+
+
+def test_pilot_skill_waits_for_the_keepers_hand_over(tmp_path):
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    [wait] = [line.strip() for line in text.splitlines() if "handed over" in line and line.strip().startswith("for i in")]
+    seconds = int(re.search(r"seq (\d+)", wait).group(1))
+    # The session can begin when the start command does, so the wait covers the command and the looks after it,
+    # and it stays under the Bash tool's 120 seconds.
+    assert keeper.START_WINDOW < seconds < 120
+    folder = tmp_path / "ease" / ".ease-context" / "pilot"
+    folder.mkdir(parents=True)
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "CLAUDE_CODE_SESSION_ID": "new"}
+    for holder, printed in ((None, ""), ("old", ""), ("new", "handed over\n")):
+        if holder:
+            (folder / "pilot.session").write_text(holder + "\n")
+        command = wait.replace(f"seq {seconds}", "seq 1")
+        result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
+        assert (result.stdout, result.stderr) == (printed, ""), holder
+
+
+def test_pilot_skill_takes_over_from_a_background_pilot():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    in_order(
+        text,
+        "  4. If `pilot.session` holds `$CLAUDE_CODE_SESSION_ID`, or holds an id",
+        "lists as not done and that is not a background session named `pilot`, answer in one line 'The pilot is already running.' and start nothing.",
+        "When the live one is a background session named `pilot`, which the keeper started, go on",
+        "  5. Record this session as the pilot",
+        'echo "$CLAUDE_CODE_SESSION_ID" > ~/ease/.ease-context/pilot/pilot.session',
+        "only after `pilot.session` is written",
+        "stop each other background session named `pilot`",
+        "`CLAUDE_CONFIG_DIR=~/.claude-ease claude stop <id>`",
+        "  6. If",
+    )
+    assert "old background session" not in text
+
+
+def test_pilot_skill_leaves_limited_workers_to_the_keeper():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    waking = text[text.index("## Waking") : text.index("## Each wake")]
+    in_order(
+        waking,
+        "The keeper, `pilot/keeper.py`, is a script that launchd runs every minute",
+        "A worker whose state in `watcher-state.json` is `limited`",
+        "`limited` is not an ended state",
+        "Never stop it, never replace it, and never write a `# waits until` line or a timer for it.",
+        "A limited worker is left to the keeper, also when it looks idle.",
+        "1. Check `pilot.session`. If it does not hold `$CLAUDE_CODE_SESSION_ID`, this window is no longer the pilot: start no watcher, end the backstop loop, handle no news and send nothing. The wake ends here.",
+        "3. Take the inbox with `outbox.py take`",
+        "skip a taken line that `decisions.md` already logs as handled",
+    )
+    assert "inbox.taken 2>/dev/null" not in text
+    in_order(
+        text[text.index("## Each wake") :],
+        "\n3. ",
+        "it belongs to the keeper, so never stop or replace it",
+        "\n7. ",
+        "only for a cut the keeper does not take: the Fable-only limit, another type, no readable reset, or a resume that failed 3 times.",
+        "\n8. ",
+        "and so does a limited one, whatever its listed state",
+        "### The model of a fresh start",
+        "an order whose worker is limited keeps its order line, with no `# waits until` line",
+    )
+
+
+def test_readme_describes_the_keeper():
+    text = README.read_text()
+    for term in (
+        "`technology.ease.pilot-keeper`",
+        "`keeper.log` in the pilot folder",
+        "the pilot never stops it, replaces it or writes a `# waits until` line for it",
+        "the pilot skips a taken line that `decisions.md` already logs as handled",
+        "Closing the window no longer ends the pilot, only `/ease:pilot stop` does.",
+        "your window takes over and that session is stopped",
+    ):
+        assert term in text, term
+    assert "Closing the window stops the pilot" not in text
+
+
+def test_plugin_version():
+    assert json.loads((SKILLS.parent / ".claude-plugin" / "plugin.json").read_text())["version"] == "0.41.0"
 
 
 def test_pilot_skill_holds_starts_at_the_limits():
@@ -578,7 +710,7 @@ def test_pilot_skill_keeps_timers():
         '"Cancel the <slug> timer"',
         "`# cancelled <YYYY-MM-DD>: <line>`",
         "`timer [<slug>] fired`, `timer [<slug>] skipped` or `timer line unreadable`",
-        "5. Handle every taken line: `timer` lines first, with [Timers](#timers), then [Each wake](#each-wake) runs.",
+        "5. Handle every other taken line: `timer` lines first, with [Timers](#timers), then [Each wake](#each-wake) runs.",
         "## Timers",
         "`- [<slug>] <workspace>: <goal>, since <since>. Report only what needs Juan, each as one ASK JUAN entry"
         " with no Run: command; when nothing does, write none.`",
