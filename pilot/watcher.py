@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """The pilot's watcher: polls the managed sessions and the driven decisions files, and exits on news.
 
-Run as `watcher.py --dir <pilot folder> [--interval 60]`. It writes its pid to
-<dir>/watcher.pid, polls at once and then every interval, and exits silently once <dir>/pilot.session no
-longer holds $CLAUDE_CODE_SESSION_ID. Standard library only.
+Run as `watcher.py --dir <pilot folder> [--interval 60]`. It writes its pid to <dir>/watcher.pid, polls at
+once and then every interval, and exits silently once <dir>/pilot.session does not hold
+$CLAUDE_CODE_SESSION_ID. That is checked before the pid is written too, so a watcher of an old window never
+replaces the new pilot's pid. Standard library only.
+
+One poll is poll_once, which any process may call. It holds a lock on <dir>/watcher.lock from loading the
+snapshot to saving it, so polls run one at a time and each piece of news is found by only one of them.
 
 Managed sessions are the `pilot-*` sessions and the sessions that uncommented `- ... (session <id>)`
 lines in <dir>/orders.md name, read with `claude agents --json --all` for each config_dir in
@@ -27,9 +31,10 @@ background as task <id>`), a background subagent (`Async agent launched successf
 `agentId: <id>`) and a watch (`Monitor started (task <id>`). A foreground subagent's agentId does not
 count, since it never gets a task-notification. A missing or unreadable transcript means nothing is pending.
 
-The snapshot is saved to <dir>/watcher-state.json after every poll, so a restarted watcher still finds
-what happened while none ran. With no saved snapshot, or an unreadable one, the first poll only takes a
-baseline. The sessions orders.md names count as driven even when `claude agents` cannot list them.
+The snapshot is loaded from <dir>/watcher-state.json at the start of every poll and saved there at its end,
+so a restarted watcher still finds what happened while none ran. With no saved snapshot, or an unreadable
+one, the poll only takes a baseline. The sessions orders.md names count as driven even when `claude agents`
+cannot list them.
 
 A managed session is stuck when it is idle on a pending wait, as above, and its transcript has not changed
 for 15 minutes or more. That is news once, as `session <name> (<id>) is stuck: idle on a pending wait for
@@ -101,6 +106,8 @@ and no finished one. Finished lines are checked on every poll; with no saved sna
 `finished`, the poll settles every line already finished. An unreadable outbox.json leaves `finished` as it is.
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -159,18 +166,25 @@ def save(folder, state):
     os.replace(file.name, os.path.join(folder, "watcher-state.json"))
 
 
-def listed_sessions(config_dir):
-    """The sessions `claude agents --json --all` lists for one config folder, or [] when the read fails."""
+def read_sessions(config_dir):
+    """The sessions `claude agents --json --all` lists for one config folder, or None when the read fails."""
     try:
         result = subprocess.run(
             ["claude", "agents", "--json", "--all"],
             env={**os.environ, "CLAUDE_CONFIG_DIR": config_dir},
             capture_output=True, text=True, timeout=60,
         )
-        sessions = json.loads(result.stdout) if result.returncode == 0 else []
-        return [s for s in sessions if isinstance(s, dict) and s.get("sessionId")]
+        sessions = json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return []
+        return None
+    if not isinstance(sessions, list):
+        return None
+    return [s for s in sessions if isinstance(s, dict) and s.get("sessionId")]
+
+
+def listed_sessions(config_dir):
+    """The sessions of read_sessions, or [] when the read fails."""
+    return read_sessions(config_dir) or []
 
 
 def transcripts(config_dir, session_id):
@@ -512,6 +526,48 @@ def paused(folder):
     return set(read(path).split())
 
 
+@contextlib.contextmanager
+def locked(folder):
+    """Hold <folder>/watcher.lock, waiting for whoever holds it."""
+    with open(os.path.join(folder, "watcher.lock"), "w") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+def poll_once(folder, accept, now=None):
+    """Poll once under the lock: append the news to inbox.txt, then save the snapshot.
+
+    `accept` holds the session ids whose state is taken as known, and `now` is epoch seconds, by default the
+    time the lock is taken. Returns the `accept` to carry into the next poll."""
+    with locked(folder):
+        now = time.time() if now is None else now
+        local_now = datetime.fromtimestamp(now)
+        utc_now = datetime.fromtimestamp(now, timezone.utc)
+        saved = load_saved(os.path.join(folder, "watcher-state.json"))
+        news, snapshot = poll(folder, saved, accept)
+        for more, state in (
+            timers(folder, saved, local_now),
+            items(folder, saved, snapshot["sessions"], local_now),
+            unpushed(folder, saved, utc_now),
+            finished(folder, saved, utc_now),
+        ):
+            news += more
+            snapshot.update(state)
+        held = paused(folder)
+        if held is not None:
+            news = [line for line in news if not any(f"({i})" in line for i in held)]
+        if news:
+            with open(os.path.join(folder, "inbox.txt"), "a") as file:
+                file.writelines(line + "\n" for line in news)
+        save(folder, snapshot)
+    return set() if held is None else accept | held
+
+
+def is_pilot(folder, session_id):
+    """True when pilot.session holds `session_id`."""
+    return bool(session_id) and read(os.path.join(folder, "pilot.session")).strip() == session_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True)
@@ -519,43 +575,19 @@ def main():
     options = parser.parse_args()
     folder = options.dir
     me = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if not is_pilot(folder, me):
+        return 0
     with open(os.path.join(folder, "watcher.pid"), "w") as file:
         file.write(f"{os.getpid()}\n")
 
-    state_path = os.path.join(folder, "watcher-state.json")
-    saved = load_saved(state_path)
     accept = set()
-    while True:
-        if not me or read(os.path.join(folder, "pilot.session")).strip() != me:
-            return 0
+    while is_pilot(folder, me):
         held = paused(folder)
         if held is not None:
             accept |= held
             time.sleep(min(options.interval, 1))
             continue
-        news, snapshot = poll(folder, saved, accept)
-        now = datetime.now()
-        timer_news, timer_state = timers(folder, saved, now)
-        item_news, item_state = items(folder, saved, snapshot["sessions"], now)
-        utc_now = datetime.now(timezone.utc)
-        unpushed_news, unpushed_state = unpushed(folder, saved, utc_now)
-        finished_news, finished_state = finished(folder, saved, utc_now)
-        news += timer_news + item_news + unpushed_news + finished_news
-        snapshot.update(timer_state)
-        snapshot.update(item_state)
-        snapshot.update(unpushed_state)
-        snapshot.update(finished_state)
-        held = paused(folder)
-        if held is not None:
-            accept |= held
-            news = [line for line in news if not any(f"({i})" in line for i in held)]
-        else:
-            accept = set()
-        if news:
-            with open(os.path.join(folder, "inbox.txt"), "a") as file:
-                file.writelines(line + "\n" for line in news)
-        saved = snapshot
-        save(folder, saved)
+        accept = poll_once(folder, accept)
         waiting = [line for line in read(os.path.join(folder, "inbox.txt")).splitlines() if line.strip()]
         if waiting:
             print(waiting[0])
@@ -564,6 +596,7 @@ def main():
         while time.time() < deadline:
             time.sleep(min(1, max(0, deadline - time.time())))
             accept |= paused(folder) or set()
+    return 0
 
 
 if __name__ == "__main__":

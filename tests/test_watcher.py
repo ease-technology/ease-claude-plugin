@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -828,3 +829,67 @@ def test_the_watcher_reports_a_finished_line_with_no_news_once_across_a_restart(
     assert still_running(watcher)
     stop(watcher)
     assert inbox(setup) == []
+
+
+def once_timer(setup):
+    """A due once timer, with a saved baseline that has not fired it."""
+    setup.agents((WORKER, "pilot-login", "busy"))
+    load_watcher().poll_once(str(setup.dir), set())
+    setup.timers(f"- [backfill] once {minute(datetime.now() - timedelta(minutes=1))} ws: run the backfill\n")
+
+
+def test_two_polls_started_together_fire_a_once_timer_one_time(setup, monkeypatch):
+    once_timer(setup)
+    watcher = load_watcher()
+    listed = watcher.listed_sessions
+
+    def slow(config_dir):
+        time.sleep(0.3)
+        return listed(config_dir)
+
+    monkeypatch.setattr(watcher, "listed_sessions", slow)
+    with ThreadPoolExecutor(2) as pool:
+        for poll in [pool.submit(watcher.poll_once, str(setup.dir), set()) for _ in range(2)]:
+            assert poll.result() == set()
+    [line] = inbox(setup)
+    assert line.startswith("timer [backfill] fired at ")
+
+
+def test_a_watcher_started_after_a_poll_does_not_repeat_its_timer(setup):
+    once_timer(setup)
+    load_watcher().poll_once(str(setup.dir), set())
+    assert len(inbox(setup)) == 1
+    (setup.dir / "inbox.txt").write_text("")
+    watcher = setup.start()
+    assert still_running(watcher)
+    stop(watcher)
+    assert inbox(setup) == []
+
+
+def test_poll_once_reads_the_timers_at_the_given_time(setup):
+    setup.agents()
+    at = datetime(2026, 1, 5, 9, 0)
+    setup.timers("- [backfill] once 2026-01-05 09:00 ws: run the backfill\n")
+    watcher = load_watcher()
+    watcher.poll_once(str(setup.dir), set(), at.timestamp() - 60)
+    assert not (setup.dir / "inbox.txt").exists()
+    watcher.poll_once(str(setup.dir), set(), at.timestamp())
+    assert inbox(setup) == ["timer [backfill] fired at 2026-01-05 09:00"]
+
+
+def test_a_watcher_whose_session_is_not_the_pilot_leaves_the_pid(setup):
+    (setup.dir / "pilot.session").write_text(OWN + "\n")
+    (setup.dir / "watcher.pid").write_text("123\n")
+    assert finish(setup.start()) == ""
+    assert (setup.dir / "watcher.pid").read_text() == "123\n"
+    assert not (setup.dir / "watcher-state.json").exists()
+
+
+def test_a_failed_session_read_is_not_an_empty_list(setup):
+    watcher = load_watcher()
+    config = str(setup.config)
+    setup.agents()
+    assert (watcher.read_sessions(config), watcher.listed_sessions(config)) == ([], [])
+    for text in ("not json", "null", "{}"):
+        (setup.config / "agents.json").write_text(text)
+        assert (watcher.read_sessions(config), watcher.listed_sessions(config)) == (None, [])
