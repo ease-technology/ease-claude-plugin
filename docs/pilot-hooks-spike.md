@@ -1,6 +1,6 @@
-# Pilot hooks spike: six facts about hooks and pushes
+# Pilot hooks spike: seven facts about hooks and pushes
 
-Checked on 2026-12-10 with Claude Code 2.1.345, in one interactive session (not `claude -p`)
+Findings 1 to 6 were checked on 2026-12-10 with Claude Code 2.1.345, in one interactive session (not `claude -p`)
 started in a temp folder outside this repo. Remote Control was off, and no phone push was sent.
 
 Findings 1 and 2 are positive, so the build goes on.
@@ -226,3 +226,52 @@ The second call's `tool_response`:
   `tool_response`, `tool_use_id`, `duration_ms`) and says the schema of `tool_response`
   "depends on the tool"; task 6 takes the shape from there and reads `pushSent` as the one
   signal that a push went out.
+
+## 7. A message from another session runs `UserPromptSubmit`: yes, when sent to the socket address
+
+Checked on 2026-12-30 with Claude Code 2.1.358, in two throwaway haiku background sessions in
+`~/ease`, a folder that was already trusted, because `claude --bg` refuses an untrusted one. Their
+tools were turned off. A throwaway plugin skill logged `UserPromptSubmit` and `Stop` from its
+frontmatter, and each session was live and idle with those hooks loaded. Both were stopped
+afterwards. The messages were sent with
+`claude -p "<prompt>" --model haiku --no-session-persistence --allowedTools "SendMessage,ListAgents" < /dev/null`
+under `env -i` with `HOME`, `PATH`, `USER`, `LOGNAME` and `CLAUDE_CONFIG_DIR`.
+
+### Which address reaches a session
+
+| Address | Result |
+| --- | --- |
+| full session id | not sent: `No agent named '<id>' is reachable. Use ListAgents to see everyone you can message.` |
+| 8-character id | not sent, the same error |
+| session name | arrived, but two sessions can share a name |
+| `uds:/tmp/cc-socks/<pid>.sock` | arrived |
+
+- `<pid>` is the session's `pid` in `claude agents --json --all`. The keeper must use this socket
+  address: ids do not work and a name can reach the wrong session.
+- An earlier session in auto mode also received a message by name, so auto mode does not hold it.
+- The sender's answer began with `SENT` after a success, sometimes followed by more text, and with
+  `Not sent. The exact error was` after a failure. So a message counts as sent only when the answer
+  starts with `SENT`.
+
+### What the hooks receive
+
+`UserPromptSubmit` ran for the message sent to the socket, with `prompt_id`
+`3b104157-c327-4148-a74b-d3f42569e3a3` and this `prompt`:
+
+```
+<cross-session-message from="uds:/tmp/cc-socks/12134.sock" from-name="ease-98" from-mode="prompting">
+peer check one, reply with the word OK
+</cross-session-message>
+```
+
+- `Stop` then ran with the same `prompt_id`.
+- In the transcript the user line has that `promptId` and `origin.kind` `"peer"`. Its content is
+  `Another Claude session sent a message:`, then the block above and a note that the user did not
+  type it.
+- So `prompt-check` sees a wake that holds `ease pilot backstop tick` and stores it as untyped, and
+  nothing has to be read from the transcript.
+
+### Hooks after a resume
+
+Observed earlier the same day: after `claude stop` and `claude --bg --resume <id>`, the session kept
+its id but its skill hooks no longer ran.

@@ -1232,6 +1232,19 @@ def test_a_backstop_tick_is_not_typed_by_juan(tmp_path, text):
     assert turn(tmp_path) == {"typed": False, "prompt_id": None, "displayed": ""}
 
 
+def test_a_wake_sent_by_another_session_is_not_typed_by_juan_and_closes_no_news(tmp_path):
+    pilot_outbox(tmp_path)
+    wake = (
+        '<cross-session-message from="uds:/tmp/cc-socks/12134.sock" from-name="ease-98" from-mode="prompting">\n'
+        "ease pilot backstop tick: run the pilot's wake steps\n"
+        "</cross-session-message>"
+    )
+    assert ok(prompt(tmp_path, wake, prompt_id="p1"))
+    assert turn(tmp_path) == {"typed": False, "prompt_id": "p1", "displayed": ""}
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p1"))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+
+
 def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
     pilot_outbox(tmp_path)
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
@@ -1392,6 +1405,38 @@ def test_the_same_or_an_absent_prompt_id_leaves_the_stored_turn_as_it_is(tmp_pat
     assert shown_as(display(tmp_path, prompt_id=hook_id)) == ""
     assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id=hook_id))
     assert turn(tmp_path) == stored
+
+
+def keeper_started(folder, session_id):
+    """Writes turn.json as the keeper does when it starts the pilot session_id."""
+    stored = {"typed": False, "prompt_id": None, "displayed": "", "keeper": session_id}
+    (folder / "turn.json").write_text(json.dumps(stored))
+
+
+@pytest.mark.parametrize("displays", [True, False], ids=["display-check first", "stop-check alone"])
+def test_the_first_turn_of_a_keeper_started_pilot_closes_no_news_and_its_next_bang_turn_is_typed(tmp_path, displays):
+    pilot_outbox(tmp_path)
+    keeper_started(tmp_path, PILOT)
+    remote_off = off(tmp_path)
+    if displays:
+        assert shown_as(display(tmp_path, final=False, prompt_id="p1")) == ""
+        assert shown_as(display(tmp_path, prompt_id="p1")) == the_list(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=remote_off, last_assistant_message=IN_OTHER_WORDS, prompt_id="p1"))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    stored = turn(tmp_path)
+    assert (stored["typed"], stored["prompt_id"], "keeper" in stored) == (False, "p1", False)
+    assert ok(stop(tmp_path, transcript_path=remote_off, last_assistant_message=IN_OTHER_WORDS, prompt_id="p2"))
+    assert turn(tmp_path) == TYPED_P2
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+def test_the_first_turn_of_a_session_the_keeper_did_not_start_is_typed(tmp_path):
+    pilot_outbox(tmp_path)
+    keeper_started(tmp_path, "another-session")
+    assert shown_as(display(tmp_path, prompt_id="p2")) is None
+    assert turn(tmp_path) == TYPED_P2
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p2"))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
 
 
 @pytest.mark.parametrize("text", [None, "{not json", "[]"], ids=["missing", "not json", "not an object"])

@@ -119,18 +119,20 @@ allows everything, with exit 0 and no output, in a session whose id is not the c
     is the hook's prompt_id, inbox.taken and taken.turn are deleted. A blocked stop deletes nothing.
   - prompt-check writes <dir>/turn.json as {"typed", "prompt_id", "displayed"}: typed is false when
     the prompt starts with `<task-notification>`, the turn a background task's exit starts, or holds
-    `ease pilot backstop tick`, the prompt of the pilot's backstop loop, and displayed, the
+    `ease pilot backstop tick`, as the pilot's backstop loop and the keeper's wake do, and displayed, the
     list this turn last showed, starts empty. An untyped prompt with the same prompt_id as a stored
     typed turn is a notification landing in the middle of it, and leaves the file as it is. It does
     not run for a turn a `!` command starts; display-check and stop-check store that one. It never
     blocks.
   - display-check first compares its prompt_id with the stored one. When both are non-empty and
     differ, a `!` command of Juan started the turn, and it stores that turn in turn.json as typed,
-    with the new prompt_id and an empty displayed. It returns no replacement on a typed turn, nor
-    when it cannot read turn.json. On an untyped turn it replaces every batch
-    with nothing, except a final batch that comes while an open item has shown false and compose
-    differs from displayed: that batch is replaced by exactly the output of compose, which is stored
-    as displayed. final ends each message, not the turn, so a list that grew since an earlier
+    with the new prompt_id and an empty displayed. The keeper starts a pilot with a turn.json whose
+    prompt_id is null and whose keeper is that session's id: the first prompt_id seen in that session
+    is stored as an untyped turn, in any other session as a typed one, and keeper is dropped either
+    way. It returns no replacement on a typed turn, nor when it cannot read turn.json. On an untyped
+    turn it replaces every batch with nothing, except a final batch that comes while an open item has
+    shown false and compose differs from displayed: that batch is replaced by exactly the output of
+    compose, which is stored as displayed. final ends each message, not the turn, so a list that grew since an earlier
     message is shown again, and a reply repeated after a stop-check block does not show it twice.
   - push-check refuses (exit 2) every push while Remote Control is off, every push while no open
     item has pushed false, and any push that is not exactly the push text, which it then names. It
@@ -457,12 +459,15 @@ def remote_control_on(path):
 
 def current_turn(folder, hook):
     """The turn of turn.json. When the hook runs with another prompt_id, the turn started with no
-    UserPromptSubmit, after a `!` command, so it is stored and returned as a new turn Juan typed."""
+    UserPromptSubmit, so it is stored and returned as a new turn: untyped when it is the first turn of
+    the pilot the keeper started, whose id is turn.json's keeper, else typed, after a `!` command."""
     with open(os.path.join(folder, "turn.json")) as file:
         turn = json.load(file)
     prompt_id = hook.get("prompt_id")
-    if prompt_id and turn.get("prompt_id") and prompt_id != turn["prompt_id"]:
-        turn = {"typed": True, "prompt_id": prompt_id, "displayed": ""}
+    keeper = turn.get("keeper")
+    if prompt_id and (keeper or turn.get("prompt_id")) and prompt_id != turn.get("prompt_id"):
+        typed = not keeper or keeper != hook.get("session_id")
+        turn = {"typed": typed, "prompt_id": prompt_id, "displayed": ""}
         write(folder, "turn.json", turn)
     return turn
 
