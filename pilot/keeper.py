@@ -27,7 +27,8 @@ shape is in watcher.py.
 The pilot part finds the pilot's session in the workspace named `ease`. From the second run in a row on with
 the pilot not busy and no watcher running, it does the watcher's poll, so a timer still lands in inbox.txt.
 A watcher runs only when the process of <dir>/watcher.pid is a watcher.py of this folder. When the sessions
-cannot be read, the part only sets its counts back to 0.
+cannot be read, the part only sets its counts back to 0. The pilot is busy while it is in a turn, as watcher.py
+defines it, so a pilot cut by a limit is not busy even while its own watcher keeps it listed as busy.
 
 News waits while inbox.txt or inbox.taken has a line. From the second run in a row on with the pilot not busy,
 the part then wakes a pilot that is listed with a pid, and tries again every 5 minutes while news waits. After
@@ -311,7 +312,7 @@ def wake_record(record, pilot_id, lines):
 
 def answered(config_dir, session_id, since):
     """True when the session's last assistant line is later than `since` and is not an API error."""
-    line = watcher.last_assistant(config_dir, session_id) or {}
+    line = watcher.last_line(config_dir, session_id, "assistant") or {}
     at = str(line.get("timestamp")).replace("Z", "+00:00")  # Python 3.9 does not read the Z
     return not line.get("isApiErrorMessage") and watcher.later(at, datetime.fromtimestamp(since, timezone.utc))
 
@@ -465,12 +466,13 @@ def deliver_news(folder, workspace, pilot_id, sessions, now, wait):
 def tend_pilot(folder, now, wait):
     """The pilot part of a run."""
     ease = next(workspace for workspace in load_workspaces(folder) if workspace["name"] == "ease")
-    sessions = watcher.read_sessions(os.path.expanduser(ease["config_dir"]))
+    config_dir = os.path.expanduser(ease["config_dir"])
+    sessions = watcher.read_sessions(config_dir)
     if not may_act(folder):
         return
     pilot_id = pilot_session(folder)
     pilot = running(sessions or [], pilot_id)
-    busy = pilot and pilot.get("status") == "busy"
+    busy = pilot and watcher.in_turn(config_dir, pilot)
     keeper = watcher.load_keeper(folder)
     before = keeper["not_busy"], keeper["no_watcher"]
     not_busy = 0 if sessions is None or busy else before[0] + 1

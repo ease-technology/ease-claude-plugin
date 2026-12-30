@@ -46,7 +46,8 @@ store.write_text(json.dumps(loaded))
 # Logs each call to calls.jsonl next to it. What it prints is the next text of its kind in answers.json, where
 # the last text of a kind repeats and a text starting with `exit ` or `hang ` also fails or never ends. The
 # kinds are agents, stop, resume (--bg --resume), start (--bg -n) and prompt (-p). It lists the sessions of
-# $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped with no pid and a wake marks it busy with one.
+# $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped with no pid and a wake marks it busy with
+# one and writes the message to its transcript.
 # A start lists a new busy session a0000001, a0000002 and so on, unless its text starts with `exit ` or `unlisted `.
 # While the file `stuck` is there, a stop changes nothing.
 FAKE_CLAUDE = """#!{python}
@@ -78,6 +79,9 @@ for session in sessions:
         session.update(state="stopped", status=None, pid=None)
     if kind == "resume" and "woke session " + session["id"] in text:
         session.update(state="working", status="busy", pid=5151)
+        for path in listing.parent.glob(f"projects/*/{{session['sessionId']}}.jsonl"):
+            with open(path, "a") as file:
+                file.write(json.dumps({{"type": "user", "message": {{"content": args[-1]}}}}) + "\\n")
 if kind == "start" and not text.startswith(("exit ", "unlisted ")):
     sessions.append({{"id": new_id, "sessionId": new_id + "-0000-0000-0000-000000000000", "name": args[2],
                      "kind": "background", "cwd": os.getcwd(), "startedAt": int(time.time() * 1000),
@@ -444,6 +448,21 @@ def test_a_woken_worker_is_left_alone_for_5_minutes_then_counts_a_failure(evenin
     assert evening.record()["resumes"][WORKER] == {"resets_at": RESET, "failures": 1, "woke_at": RESET + 300}
 
 
+def test_a_cut_worker_listed_busy_for_a_background_task_is_resumed_once(evening):
+    evening.list(evening.worker(status="busy"))
+    assert at(evening, -1) == []
+    assert at(evening, 0) == [STOP, resume(evening)]
+    # It is busy with its new turn, past the 5 minutes and with no answer yet.
+    assert at(evening, *range(1, 12)) == []
+    assert evening.record()["resumes"][WORKER] == {"resets_at": RESET, "failures": 0, "woke_at": RESET}
+
+
+def test_a_worker_somebody_else_resumed_is_left_alone(evening):
+    evening.list(evening.worker(status="busy"))
+    transcript(evening, WORKER, {"type": "user"})
+    assert at(evening, *range(10)) == []
+
+
 def test_a_new_reset_starts_from_0_failures(evening):
     evening.answers(resume=["exit 1", "exit 1", "woke session 11111111"])
     for minute in range(3):
@@ -500,6 +519,7 @@ def test_an_interactive_or_an_ended_copy_gets_no_stop(evening, copy):
     evening.run()
     evening.calls()
     evening.list(evening.worker(status="busy"), evening.worker("abcdef12-0000-0000-0000-000000000000", **copy))
+    transcript(evening, WORKER, {"type": "user"})  # the worker is in a new turn
     evening.run(RESET + 60)
     assert evening.commands() == []
 
@@ -622,15 +642,21 @@ def test_a_watcher_pid_of_another_process_counts_as_no_watcher(evening, start, s
     assert len(evening.inbox()) == 1
 
 
+def start_watcher(evening, start):
+    """Start the pilot's own watcher and wait until its first poll is saved."""
+    process = start(str(KEEPER.parent / "watcher.py"), "--dir", str(evening.dir))
+    deadline = time.time() + 30
+    while not (evening.dir / "watcher-state.json").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    return process
+
+
 def test_a_running_watcher_gives_no_keeper_poll_and_a_dead_one_does(evening, start):
     evening.rest()
     timers = evening.dir / "timers.md"
     text = timers.read_text()
     timers.unlink()
-    process = start(str(KEEPER.parent / "watcher.py"), "--dir", str(evening.dir))
-    deadline = time.time() + 30
-    while not (evening.dir / "watcher-state.json").exists() and time.time() < deadline:
-        time.sleep(0.05)
+    process = start_watcher(evening, start)
     timers.write_text(text)
     for minute in range(3):
         evening.run(RESET + 60 * minute)
@@ -752,6 +778,18 @@ def test_a_busy_run_starts_the_two_runs_again(news):
     news.pilot["status"] = "idle"
     news.list()
     assert wakes(news, 2, 3) == [3]
+
+
+@pytest.mark.parametrize("line, woken", [
+    (None, [1]), ({"type": "user", "isSidechain": True}, [1]), ({"type": "user"}, []), ({"type": "assistant"}, []),
+])
+def test_a_cut_pilot_listed_busy_is_woken_unless_a_new_turn_began(news, line, woken):
+    news.pilot["status"] = "busy"
+    news.list()
+    news.cut(PILOT)
+    if line:
+        transcript(news, PILOT, line)
+    assert wakes(news, 0, 1, 2) == woken
 
 
 def test_a_wake_the_pilot_answered_is_completed(news):
@@ -1169,21 +1207,43 @@ def test_a_timer_due_after_the_window_was_closed_reaches_one_new_pilot(evening):
     assert waiting(evening) == []
 
 
-def test_news_of_a_turn_cut_right_after_take_is_taken_again_and_cleared(evening):
+def cut_after_take(evening, start, kind, resets_at):
+    """A turn takes the due timer line, starts the pilot's watcher and is cut, which leaves the pilot listed busy."""
     evening.rest()
     command, = at(evening, 0, 1)
     assert command[0] == "-p"
     line = fired(RESET + 60)
     assert take(evening, "cut") == [line]
-    evening.cut(PILOT, resets_at=RESET + 1200)  # no Stop hook runs
+    process = start_watcher(evening, start)
+    update(evening, PILOT, status="busy")
+    assert at(evening, 2) == []
+    evening.cut(PILOT, kind, resets_at)  # no Stop hook runs
     assert (evening.inbox(), waiting(evening)) == ([], [line])
-    assert at(evening, *range(2, 20)) == []
+    return line, process
+
+
+def test_news_of_a_turn_cut_right_after_take_is_taken_again_and_cleared(evening, start):
+    line, process = cut_after_take(evening, start, "five_hour", RESET + 1200)
+    assert at(evening, *range(3, 20)) == []
     command, = at(evening, 20)
     assert command[0] == "-p"
     assert take(evening, "again") == [line]
-    end_turn(evening, "again", RESET + 1220)
+    assert at(evening, *range(21, 28)) == []  # still in that turn
+    end_turn(evening, "again", RESET + 1680)
     assert waiting(evening) == []
-    assert at(evening, *range(21, 40)) == []
+    assert at(evening, *range(28, 40)) == []
+    assert process.poll() is None
+
+
+def test_news_of_a_turn_a_fable_only_limit_cut_after_take_goes_to_one_opus_pilot(evening, start):
+    line, process = cut_after_take(evening, start, "seven_day_overage_included", RESET + 86400)
+    assert at(evening, 3, 4, 5) == []  # within 5 minutes of the last wake
+    assert process.poll() is None
+    assert at(evening, 6) == [OPUS]
+    assert take(evening, "first") == [line]
+    end_turn(evening, "first", RESET + 380)
+    assert waiting(evening) == []
+    assert at(evening, *range(7, 20)) == []
 
 
 def test_after_a_mac_restart_the_work_goes_on(evening, start):

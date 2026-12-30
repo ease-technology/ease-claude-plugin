@@ -38,11 +38,16 @@ cannot list them.
 
 A worker is limited when an account-wide usage limit cut it, so the keeper can resume it at the reset. It is
 the latest session (highest startedAt) of an uncommented `- [<slug>] ` order line in orders.md, by the name and
-id rule of a moving item below. It is a managed background session that is not busy, and the last assistant
-line of its transcript is a `five_hour` or `seven_day` cut with a readable resetsAt, whatever background task
-is pending. Its state is `limited`, which is not ended, not stuck and not news. Any other cut, such as the
-Fable-only `seven_day_overage_included`, changes nothing. A busy session with such a cut was resumed and is
-working, even when its listed state is still an ended one.
+id rule of a moving item below. It is a managed background session that is not in a turn, and the last
+assistant line of its transcript is a `five_hour` or `seven_day` cut with a readable resetsAt, whatever
+background task is pending. Its state is `limited`, which is not ended, not stuck and not news. Any other
+cut, such as the Fable-only `seven_day_overage_included`, makes no worker limited. A session in a turn after
+an account-wide cut was resumed and is working, even when its listed state is still an ended one.
+
+A session is in a turn when it is listed busy, unless the last user or assistant line of its transcript is an
+API error, which a limit is too. `claude agents` also lists a session as busy while only a background task it
+started still runs, and a resume, a wake or a message writes its user line after the error at once. A managed
+session that is listed busy, was cut by any limit and is not in a turn counts as idle in every rule here.
 
 The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
   {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>],
@@ -241,8 +246,8 @@ def pending(config_dir, session_id):
     return bool(started - ended)
 
 
-def last_assistant(config_dir, session_id):
-    """The last assistant line of the session's transcript, subagents' lines aside, or None."""
+def last_line(config_dir, session_id, *types):
+    """The last line of one of `types` in the session's transcript, subagents' lines aside, or None."""
     try:
         path = max(transcripts(config_dir, session_id), key=os.path.getmtime)
         with open(path) as file:
@@ -254,9 +259,17 @@ def last_assistant(config_dir, session_id):
             line = json.loads(text)
         except ValueError:
             continue
-        if isinstance(line, dict) and line.get("type") == "assistant" and not line.get("isSidechain"):
+        if isinstance(line, dict) and line.get("type") in types and not line.get("isSidechain"):
             return line
     return None
+
+
+def in_turn(config_dir, session):
+    """True when the listed session is busy with a turn, and not only with a background task after a cut one."""
+    if session.get("status") != "busy":
+        return False
+    line = last_line(config_dir, session["sessionId"], "user", "assistant") or {}
+    return line.get("isApiErrorMessage") is not True
 
 
 def cut(config_dir, session_id):
@@ -264,7 +277,7 @@ def cut(config_dir, session_id):
 
     The session is cut when the last assistant line of its transcript is a limit error. resetsAt is None when
     it is not a positive number."""
-    line = last_assistant(config_dir, session_id) or {}
+    line = last_line(config_dir, session_id, "assistant") or {}
     limits = line.get("quotaLimits")
     if line.get("isApiErrorMessage") is not True or line.get("error") != "rate_limit":
         return None
@@ -332,7 +345,7 @@ def limited_workers(text, listed, keeper):
             continue
         config_dir, s = max(workers, key=lambda worker: worker[1].get("startedAt") or 0)
         session_id = s["sessionId"]
-        if session_id in taken or s.get("kind") != "background" or s.get("status") == "busy":
+        if session_id in taken or s.get("kind") != "background" or in_turn(config_dir, s):
             continue
         resets_at = account_reset(config_dir, session_id)
         if resets_at and not gave_up(keeper, session_id, resets_at):
@@ -386,6 +399,8 @@ def poll(folder, saved, accept):
         if not is_managed(session_id, s.get("name")):
             continue
         status = s.get("status")
+        if status == "busy" and cut(config_dir, session_id) and not in_turn(config_dir, s):
+            status = "idle"
         state = s.get("state") or status
         if session_id in limited:
             state = "limited"

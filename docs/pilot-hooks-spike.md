@@ -294,6 +294,27 @@ with its tools off as the pilot. A `claude` wrapper refused `-n pilot`.
   `claude agents` and the folder are gone.
 - The session, which had not loaded the pilot skill, answered that it does not run the wake steps because the
   message came from another session. So SKILL.md now says that the keeper's wake arrives that way and counts as
-  the backstop's own tick. A session with the pilot skill was not part of this run.
+  the backstop's own tick.
 - `keeper.log` held only Claude's warning that this sign-in can end from now until 2027-01-01. The keeper can wake,
   start and resume nothing after the sign-in ends, until `claude auth login`.
+
+A follow-up run on the same day used a session with the pilot skill:
+
+| Time | What happened |
+| --- | --- |
+| 13:30:53 | the keeper started a pilot with `/ease:pilot keeper` |
+| 13:31:48 | by then it had taken over and logged the waiting line |
+| 13:37:32 | the keeper's message reached it |
+| 13:37:43 | by then it had taken and carried out the timer line |
+
+### A session can be listed `busy` with no turn
+
+Observed on 2026-12-30 on background and interactive sessions: a session whose turn has ended stays listed `busy`
+in `claude agents` while a background task it started still runs. The pilot always has one, its watcher. So
+`busy` alone does not say that a cut session works again.
+
+The transcripts under `~/.claude-ease/projects` tell the two apart. After a limit error, a resume, a wake, a
+message or a task-notification writes a user line before the new turn's first answer, and without one of these the
+error stays the last user or assistant line. The one exception seen is a slash command such as `/model`, which writes
+user lines and starts no turn. A session cut and then left after such a command counts as busy until its background
+task ends.

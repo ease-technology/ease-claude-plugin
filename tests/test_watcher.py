@@ -1032,9 +1032,36 @@ def test_a_worker_its_order_names_by_id_is_limited(setup):
     ]
 
 
-def test_a_busy_worker_with_a_stale_ended_state_is_working(working):
+@pytest.mark.parametrize("state", ["blocked", "working"])
+def test_a_busy_worker_is_limited_until_a_new_turn_begins(working, state):
+    listing(working, worker(state=state, status="busy"))
     working.transcript(WORKER, cut_line())
-    listing(working, worker(status="busy"))
+    assert polled(working) == ([], {WORKER: "limited"})
+    working.transcript(WORKER, cut_line(), json.dumps({"type": "user", "message": {}}))
+    assert polled(working) == ([], {WORKER: "working"})
+
+
+def test_a_busy_worker_whose_resumes_failed_is_ended(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker(state="working", status="busy"))
+    record(working, 3)
+    line = f"session pilot-login ({WORKER}) is idle: its resume after the limit failed 3 times"
+    assert polled(working) == ([line], {WORKER: "idle"})
+
+
+def test_a_fable_only_cut_worker_busy_with_a_background_task_is_stuck_after_15_minutes(working):
+    task = '{"content": "Command running in background with ID: b1"}'
+    path = working.transcript(WORKER, task, cut_line("seven_day_overage_included"))
+    listing(working, worker(state="working", status="busy"))
+    assert polled(working) == ([], {WORKER: "working"})
+    age(path, 15)
+    line = f"session pilot-login ({WORKER}) is stuck: idle on a pending wait for 15 minutes"
+    assert polled(working, times=2) == ([line], {WORKER: "working"})
+
+
+def test_a_busy_worker_with_an_api_error_that_is_no_limit_is_working(working):
+    working.transcript(WORKER, cut_line(error="server_error", quotaLimits=None))
+    listing(working, worker(state="working", status="busy"))
     assert polled(working) == ([], {WORKER: "working"})
 
 
