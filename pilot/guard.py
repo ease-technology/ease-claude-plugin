@@ -7,6 +7,7 @@ except a command that cannot be parsed, which is let through with a note. Standa
 
 With --allow-pilot-commands, a Bash call that is not blocked and is only the pilot's `claude stop`,
 wake or worker start (see pilot_command) gets an explicit allow decision as JSON on stdout.
+The worker start names --model fable or --model opus right before the prompt.
 """
 import argparse
 import fnmatch
@@ -30,6 +31,7 @@ WORKER_FLAGS = [
     "--permission-mode", "auto", "--disallowedTools", "AskUserQuestion",
     "--settings", "~/ease/.ease-context/pilot/worker-settings.json",
 ]
+WORKER_MODELS = {"fable", "opus"}
 PILOT_NAME = re.compile(r"pilot-[A-Za-z0-9-]+")
 SHELL_EXPANDED = set("{}*?[#")
 PILOT_ALLOW = {
@@ -123,11 +125,13 @@ def pilot_piece(tokens):
     if len(rest) == 5 and rest[:3] == ["claude", "--bg", "--resume"] and plain(rest[3]) and plain(rest[4]):
         return "wake"
     if (
-        len(rest) == 11
+        len(rest) == 13
         and rest[:3] == ["claude", "--bg", "-n"]
         and PILOT_NAME.fullmatch(rest[3])
         and rest[4:10] == WORKER_FLAGS
-        and plain(rest[10])
+        and rest[10] == "--model"
+        and rest[11] in WORKER_MODELS
+        and plain(rest[12])
     ):
         return "worker"
     return None
@@ -136,6 +140,7 @@ def pilot_piece(tokens):
 def pilot_command(command):
     """True when the command is only the pilot's `claude stop`, wake or worker start, with optional `cd <dir>` pieces.
 
+    The worker start names --model fable or --model opus right before the prompt.
     Unquoted < > ( ) are split off as their own tokens, so a redirect or subshell never matches a form,
     and an unquoted { } * ? [ # refuses the whole command, since the shell would not pass it on as one argument.
     """

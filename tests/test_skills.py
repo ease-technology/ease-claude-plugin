@@ -43,6 +43,17 @@ def test_every_skill_has_name_and_description():
         assert field(lines, "description"), f"{path} has an empty description"
 
 
+def test_worker_agent_runs_on_opus_and_the_others_inherit():
+    models = {path.stem: field(frontmatter(path), "model") for path in (SKILLS.parent / "agents").glob("*.md")}
+    assert models == {
+        "worker": "opus",
+        "interviewer": "inherit",
+        "planner": "inherit",
+        "reviewer": "inherit",
+        "thread-judge": "inherit",
+    }
+
+
 def test_autopilot_skill_names_its_rules():
     text = (SKILLS / "autopilot" / "SKILL.md").read_text()
     for term in (
@@ -266,9 +277,31 @@ def test_pilot_skill_names_its_rules():
         "Type /rc to reach it from your phone",
         "The pilot is already running",
         "Pilot is full. Type /ease:pilot stop, then /clear, then /ease:pilot.",
-        'env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" CLAUDE_CONFIG_DIR=<config_dir> claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json',
-        "claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json",
-        'env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" CLAUDE_CONFIG_DIR=<dir> claude --bg -n <original name>-<n>',
+        'env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" CLAUDE_CONFIG_DIR=<config_dir> claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json --model <fable|opus> "/ease:load-context <project>',
+        'claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json --model <fable|opus> "/ease:load-context <project>',
+        'env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" CLAUDE_CONFIG_DIR=<dir> claude --bg -n <original name>-<n> --permission-mode auto --disallowedTools AskUserQuestion --model <fable|opus> "/ease:load-context <project>',
+        'CLAUDE_CONFIG_DIR=<config_dir> claude -p "/usage" --no-session-persistence`, once per workspace per wake.',
+        "The output has three lines, `Current session`, `Current week (all models)` and `Current week (Fable)`, each with a percent used and a reset time.",
+        "The first of these rules that holds picks the model:",
+        "1. The Fable week is at 100 percent: opus.",
+        "2. Juan's words on the order, its goal or a checklist line, name a model: that model.",
+        "3. The Fable week is at 90 percent or more: opus.",
+        "4. The order still has thinking to do (research, analysis, a diagnosis of an unknown cause, a design, or its ticket and plan are not yet approved): fable.",
+        "5. Anything else, and any doubt: opus.",
+        "So a new order with no model named starts with `--model fable` while the Fable week is under 90 percent, and a successor or restart of an order whose plan is approved and that has no thinking left, or any start you are in doubt about, has `--model opus`.",
+        "An order can name fable or opus only, and a full name such as Opus 5.5 maps to its alias.",
+        "Another model is not a named model: the rest of the rule decides, and you tell Juan so in one chat line.",
+        "The model is not stored on the order line. A live order changes model only through a handoff.",
+        "A model Juan named is the start's model while the Fable week is under 100 percent.",
+        "At 100 percent the start is on Opus whatever he named.",
+        "At 90 to 99 percent with none named it is on Opus even with thinking to do.",
+        "When his named model puts a start on Fable at 90 percent or more, save one news item that names the percent and the reset time",
+        'outbox.py add --kind result --item <n> --ref <decisions.md>#<n> --reason "You named Fable for it. The Fable week is at <percent> percent and resets <reset time>." "<order name> started on Fable"',
+        "is not news either, with one exception: the news item of [The model of a fresh start](#the-model-of-a-fresh-start), for a start on Fable at 90 percent or more.",
+        "The fresh session takes its model from [The model of a fresh start](#the-model-of-a-fresh-start).",
+        "named `pilot-<slug>-<n>`, with its model from [The model of a fresh start](#the-model-of-a-fresh-start).",
+        "with the command below and its model from [The model of a fresh start](#the-model-of-a-fresh-start).",
+        "a prompt right after `AskUserQuestion` is read as a tool name, and the session starts with no prompt.",
         "ignoring --session-id", "the shell does not expand `~` after `=` in an argument to `env`", "a session that is busy, idle or even done still counts as running",
         "add \"build in a worktree\" to the worker's goal",
         "Do the same when you can't tell.",
@@ -276,6 +309,70 @@ def test_pilot_skill_names_its_rules():
         "draft it with `/ease:message`",
     ):
         assert term in text, term
+
+
+def test_pilot_skill_holds_starts_at_the_limits():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    model = text[text.index("### The model of a fresh start") : text.index("### The pilot's own questions")]
+    for term in (
+        "When `Current session` or `Current week (all models)` is at 90 percent or more, no session starts for that order.",
+        "Its line in `orders.md` becomes `# waits until <reset time>: <line>`, backed by a `once` timer",
+        "The reset time is written as `YYYY-MM-DD HH:MM` in local time",
+        "a reset printed without a year is the next such date.",
+        "When both are at 90 percent or more, the order waits for the later reset.",
+        "The start made after the reset is the same start, so a successor keeps its `Continue from <path>` line.",
+        "When the read fails, or one of the three lines is missing or has no percent, no session starts in that workspace",
+        "the pilot adds one ASK JUAN question for the workspace, not one per start.",
+        "placed under the item of the first order it holds, and overnight it waits for the morning message like every question",
+        '"Start the ease sessions on Opus without reading the limits?"',
+        "After his yes, every start there carries `--model opus` until a read works again.",
+        "After his no, none starts there until a read works again.",
+        "When the watcher reports an item held by this gate as lost, start nothing and ask nothing more.",
+    ):
+        assert term in model, term
+    steps = text[text.index("## Each wake") : text.index("### The model of a fresh start")]
+    for term in (
+        "A worker whose last message is a usage-limit message is restarted by the rule and the first gate of [The model of a fresh start](#the-model-of-a-fresh-start), and that restart does not count toward the 3-restart limit.",
+        "That prompt is a wake, so it takes no model and no limit gate.",
+        "Start none while a usage-limit message from the last hour is in a worker's last message.",
+        "That sentence is the gate only for the Opus starts made after Juan's yes while the limits cannot be read; every other start follows the two gates of [The model of a fresh start](#the-model-of-a-fresh-start).",
+    ):
+        assert term in steps, term
+    follow_ups = text[text.index("### The pilot's own follow-ups") : text.index("## Juan's rules")]
+    for term in (
+        "the words name that start, such as `start order <slug>`, and for a successor they also hold its `Continue from <path>` line.",
+        "the pilot turns the `# waits until` line back into its order line and makes that same start, with a new limits read.",
+    ):
+        assert term in follow_ups, term
+
+
+def test_pilot_skill_moves_running_sessions_between_models():
+    text = (SKILLS / "pilot" / "SKILL.md").read_text()
+    waking = text[text.index("## Waking") : text.index("## Each wake")]
+    for term in (
+        "On every tick, also read the limits of each workspace that has a running managed session, as [The model of a fresh start](#the-model-of-a-fresh-start) says.",
+        "When the Fable week is at 90 percent or more, ask each running Fable session to hand off, as that part says, except one whose order Juan named Fable for.",
+        "No running session is stopped or reported for the session limit or the all-models week.",
+        "When the limits cannot be read on a tick, ask no running session to hand off.",
+    ):
+        assert term in waking, term
+    steps = text[text.index("## Each wake") : text.index("### The model of a fresh start")]
+    for term in (
+        "A busy worker is never touched, except by a slow-down request in step 10 or a request to hand off from [The model of a fresh start](#the-model-of-a-fresh-start).",
+        "Log the old session, the new session, the new session's model and, in a few words, the rule that picked it, and the old session's token count from [Context size](#context-size) in `decisions.md`.",
+        "9. Log every start, stop and restart in `decisions.md`, with the session name and the reason. The line of each start, successor and restart also names the model and, in a few words, the rule that picked it.",
+    ):
+        assert term in steps, term
+    model = text[text.index("### The model of a fresh start") : text.index("### The pilot's own questions")]
+    for term in (
+        "When Juan names a model for a running order and the rule now picks a model other than the one its session runs on, ask that session to hand off: with [Sending a message](#sending-a-message), ask it to finish its step, run `/ease:handoff` and end `Order: handed off`.",
+        "Step 6 of [Each wake](#each-wake) then starts the successor by the rule. This holds for every managed session, handed-over ones included.",
+    ):
+        assert term in model, term
+    sending = text[text.index("## Sending a message") : text.index("## Talking to Juan")]
+    assert "A wake never takes `--model`: the session keeps the model saved at its start, and a wake with a flag starts a copy without its name, permission mode or guard." in sending
+    words = text[text.index("## Juan's words") : text.index("## Waking")]
+    assert "its model, read from `message.model` on the last assistant line of its transcript, skipping `<synthetic>` lines as [Context size](#context-size) does, or `model unknown` when it cannot be read," in words
 
 
 def test_pilot_skill_talks_to_juan_by_name_and_reason():
@@ -345,6 +442,8 @@ def test_readme_names_the_same_rules():
         "a finished `- [x]` line of your list with no news saved for its order",
         "its last news, when it has any, stands in place of moving or not moving",
         "It does not run after a `!` command of yours",
+        '`claude --bg -n pilot-<slug> --permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json --model <fable|opus> "<prompt>"`',
+        "When the session limit or the all-models week is at 90% or more, the start waits until the reset",
     ):
         assert term in text, term
 
@@ -483,7 +582,7 @@ def test_pilot_skill_keeps_timers():
         "## Timers",
         "`- [<slug>] <workspace>: <goal>, since <since>. Report only what needs Juan, each as one ASK JUAN entry"
         " with no Run: command; when nothing does, write none.`",
-        "`max_workers`, usage-limit holds, the worktree rule and the 60-second start check all apply.",
+        "`max_workers`, the model rule and the limit gates of [The model of a fresh start](#the-model-of-a-fresh-start), the worktree rule and the 60-second start check all apply.",
         "a timer order has no checklist lines",
         "set the recurring line's `last` to the `fired at` time, or comment a once line out as `# done <time>: <line>`",
         "is logged in `decisions.md` and changes nothing: no order or worker starts, and the line's `last` stays",

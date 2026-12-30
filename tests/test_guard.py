@@ -1,13 +1,16 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
 from conftest import git_repo
 
 GUARD = Path(__file__).resolve().parent.parent / "pilot" / "guard.py"
+PILOT_SKILL = GUARD.parent.parent / "skills" / "pilot" / "SKILL.md"
 
 
 @pytest.fixture
@@ -263,15 +266,22 @@ WAKE = f'cd /tmp && {CLEAN_ENV} CLAUDE_CONFIG_DIR=/Users/j/.claude-ease claude -
 WORKER_FLAGS = "--permission-mode auto --disallowedTools AskUserQuestion --settings ~/ease/.ease-context/pilot/worker-settings.json"
 
 
-def worker_start(name="pilot-add-login", flags=WORKER_FLAGS, env=CLEAN_ENV, prompt='"/ease:autopilot add login"'):
-    return f"cd ~/join-souk && {env} CLAUDE_CONFIG_DIR=/Users/j/.claude-souk claude --bg -n {name} {flags} {prompt}"
+def worker_start(
+    name="pilot-add-login",
+    flags=WORKER_FLAGS,
+    env=CLEAN_ENV,
+    model="--model opus",
+    prompt='"/ease:autopilot add login"',
+):
+    return f"cd ~/join-souk && {env} CLAUDE_CONFIG_DIR=/Users/j/.claude-souk claude --bg -n {name} {flags} {model} {prompt}"
 
 
 PILOT_COMMANDS = [
     "claude stop abc",
     "CLAUDE_CONFIG_DIR=~/.claude-souk claude stop abc",
     WAKE,
-    worker_start(),
+    worker_start(model="--model opus"),
+    worker_start(model="--model fable"),
     worker_start("pilot-add-login-2", prompt='"/ease:autopilot add login\nContinue from /x/handoffs/add-login.md"'),
     worker_start(prompt='"/ease:load-context souk\n/ease:autopilot add login\n  - [ ] test data on the accounts of everyone at joinsouk.com\nContext: the Souk app, repo souk"'),
 ]
@@ -283,6 +293,32 @@ def test_allows_pilot_commands_with_the_flag(repo, command):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == PILOT_ALLOW
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize("model", ["fable", "opus"])
+def test_allows_the_start_command_the_pilot_skill_gives(repo, model):
+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", PILOT_SKILL.read_text(), re.DOTALL | re.MULTILINE)
+    [command] = [
+        dedent(block)
+        for block in blocks
+        if block.lstrip().startswith("cd <path> && env -i") and "claude --bg -n pilot-<slug>" in block
+    ]
+    for placeholder, value in {
+        "<path>": "~/join-souk",
+        "<config_dir>": "/Users/j/.claude-souk",
+        "<slug>": "add-login",
+        "<project>": "souk",
+        "<goal>": "add login",
+        "<checklist lines>": "  - [ ] test data on the accounts of everyone at joinsouk.com",
+        "<starting context>": "Context: the Souk app, repo souk",
+        "<fable|opus>": model,
+    }.items():
+        assert placeholder in command, placeholder
+        command = command.replace(placeholder, value)
+    assert not re.search(r"<[^>]*>", command), command
+    result = guard(repo, command, allow_pilot=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == PILOT_ALLOW
 
 
 @pytest.mark.parametrize("command", PILOT_COMMANDS)
@@ -318,6 +354,11 @@ def test_pilot_commands_get_no_allow_without_the_flag(repo, command):
         "CLAUDE_CONFIG_DIR=/a " + WAKE.split("&& ", 1)[1],
         WAKE.replace("CLAUDE_CONFIG_DIR=/Users/j/.claude-ease", "CLAUDE_CONFIG_DIR=~/.claude-ease"),
         worker_start().replace("CLAUDE_CONFIG_DIR=/Users/j/.claude-souk", "CLAUDE_CONFIG_DIR=~/.claude-souk"),
+        worker_start(model=""),
+        worker_start(model="--model sonnet"),
+        worker_start(flags="--model opus " + WORKER_FLAGS, model=""),
+        worker_start(model="", prompt='"/ease:autopilot add login" --model opus'),
+        WAKE.replace('"go on && stop"', '--model opus "go on && stop"'),
     ],
 )
 def test_no_allow_for_other_commands(repo, command):
