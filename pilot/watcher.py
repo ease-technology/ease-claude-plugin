@@ -335,11 +335,15 @@ def limited_workers(text, listed, keeper):
 
     `text` is orders.md, `listed` the (config_dir, session) pairs of every workspace and `keeper` its record."""
     taken = set(TAKEN.findall(text))
+    orders = list(order_lines(text.splitlines()))
+    # `pilot-login-2` is the second worker of `login`, unless there is an order `login-2`.
+    first_workers = {f"pilot-{slug}": slug for slug, _ in orders}
     found = {}
-    for slug, ids in order_lines(text.splitlines()):
+    for slug, ids in orders:
         workers = [
             (config_dir, s) for config_dir, s in listed
             if works_on(slug, ids, s["sessionId"], s.get("name")) and not is_copy(keeper, s["sessionId"])
+            and (s["sessionId"] in ids or first_workers.get(s.get("name"), slug) == slug)
         ]
         if not workers:
             continue

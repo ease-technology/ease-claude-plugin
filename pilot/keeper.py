@@ -33,14 +33,16 @@ defines it, so a pilot cut by a limit is not busy even while its own watcher kee
 News waits while inbox.txt or inbox.taken has a line. From the second run in a row on with the pilot not busy,
 the part then wakes a pilot that is listed with a pid, and tries again every 5 minutes while news waits. After
 an account-wide cut it waits for the resetsAt. A wake is a short haiku session that sends the pilot one message.
-It was sent when claude exits 0 and its answer starts with SENT, and it is completed when the pilot's last
-assistant line is later than the wake and is not an API error. The completed wakes are counted until a new line
-arrives.
+It was sent when claude exits 0 and its answer starts with SENT. A sent wake counts as completed at the next try,
+also when the pilot gave no answer or an API error, such as a full context: only a wake that a usage limit cut
+does not count. The completed wakes are counted until a new line arrives; one more copy of a waiting line is not
+new, because the watcher repeats some lines.
 
 In place of the wake, the part starts a fresh pilot, a background session named `pilot`, when the pilot is not
 running, when the Fable-only limit cut it (the new one then runs on Opus and no reset is waited for), or when 3
 completed wakes left the same lines waiting. A start is a try like a wake. When the pilot of that last case
-completes its start or a later wake and the lines still wait, the keeper is quiet until a new line arrives.
+answers its start or a later wake, or completes 3 with no answer, and the lines still wait, the keeper is quiet
+until a new line arrives.
 
 A start first stops the last pilot the keeper started, when it still runs, and gives up when that fails. No
 other session is ever stopped, so an old window stays open. pilot.session gets the new session's id only while
@@ -59,7 +61,6 @@ import subprocess
 import sys
 import time
 import traceback
-from collections import Counter
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -68,7 +69,8 @@ import watcher  # noqa: E402
 LABEL = "technology.ease.pilot-keeper"
 INSTALLED = "~/.claude-ease/plugins/installed_plugins.json"
 INTERVAL = 60
-TRIES = 5  # launchd can still be unloading the agent when bootout returns, so on and off try again each second
+TRIES = 5  # a bootstrap can fail right after an unload, so `on` tries again each second
+UNLOAD_TRIES = 30  # seconds: launchd gives a run that ends 20 to clean up, and lists the agent until then
 CLAUDE_TIMEOUT = 60
 STOP_WAIT = 10  # a stop finishes after `claude stop` returns
 WOKE_WAIT = 5 * 60
@@ -108,9 +110,9 @@ def loaded(label):
     return launchctl("print", f"{domain()}/{label}").returncode == 0
 
 
-def until(check):
-    """Call `check` up to TRIES times, a second apart, until it is true. Returns whether it was."""
-    for attempt in range(TRIES):
+def until(check, tries):
+    """Call `check` up to `tries` times, a second apart, until it is true. Returns whether it was."""
+    for attempt in range(tries):
         if attempt:
             time.sleep(1)
         if check():
@@ -151,6 +153,7 @@ def on(folder, label, installed):
     with open(path, "wb") as file:
         plistlib.dump(agent(folder, label, installed), file)
     launchctl("bootout", f"{domain()}/{label}")
+    until(lambda: not loaded(label), UNLOAD_TRIES)
     error = ""
 
     def bootstrap():
@@ -159,7 +162,7 @@ def on(folder, label, installed):
         error = " ".join(result.stderr.split())
         return result.returncode == 0
 
-    if until(bootstrap) and loaded(label):
+    if until(bootstrap, TRIES) and loaded(label):
         return 0
     launchctl("bootout", f"{domain()}/{label}")
     delete_plist(label)
@@ -170,7 +173,7 @@ def on(folder, label, installed):
 def off(label):
     result = launchctl("bootout", f"{domain()}/{label}")
     delete_plist(label)
-    if until(lambda: not loaded(label)):
+    if until(lambda: not loaded(label), UNLOAD_TRIES):
         return 0
     print(f"keeper: {label} is still loaded: {' '.join(result.stderr.split())}", file=sys.stderr)
     return 1
@@ -304,17 +307,21 @@ def wake_record(record, pilot_id, lines):
     if not record or record["session"] != pilot_id:
         return {"session": pilot_id, "lines": lines, "tried_at": None, "sent": False, "completed": 0,
                 "fresh": False, "quiet": False}
-    new_line = Counter(lines) - Counter(record["lines"])
+    new_line = set(lines) - set(record["lines"])
     # The last wake was not about the new line, so it does not count for these lines either.
     reset = {"sent": False, "completed": 0, "fresh": False, "quiet": False} if new_line else {}
     return {**record, "lines": lines, **reset}
 
 
-def answered(config_dir, session_id, since):
-    """True when the session's last assistant line is later than `since` and is not an API error."""
+def answer(config_dir, session_id, since):
+    """What the session said after `since`: "answered", "cut" by a usage limit, or "none", also for another error."""
     line = watcher.last_line(config_dir, session_id, "assistant") or {}
     at = str(line.get("timestamp")).replace("Z", "+00:00")  # Python 3.9 does not read the Z
-    return not line.get("isApiErrorMessage") and watcher.later(at, datetime.fromtimestamp(since, timezone.utc))
+    if not watcher.later(at, datetime.fromtimestamp(since, timezone.utc)):
+        return "none"
+    if not line.get("isApiErrorMessage"):
+        return "answered"
+    return "cut" if line.get("error") == "rate_limit" else "none"
 
 
 def running(sessions, session_id):
@@ -439,9 +446,10 @@ def deliver_news(folder, workspace, pilot_id, sessions, now, wait):
         return
     if not may_act(folder) or pilot_session(folder) != pilot_id:
         return
-    if record["sent"] and answered(config_dir, pilot_id, record["tried_at"]):
+    said = answer(config_dir, pilot_id, record["tried_at"]) if record["sent"] else "cut"
+    if said != "cut":
         record["completed"] += 1
-    if record["fresh"] and record["completed"]:
+    if record["fresh"] and (said == "answered" or record["completed"] >= WAKES):
         record.update(sent=False, quiet=True)
         watcher.save(folder, keeper, "keeper.json")
         log("a fresh pilot left the same news waiting; the keeper is quiet until a new line arrives")

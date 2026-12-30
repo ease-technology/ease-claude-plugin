@@ -183,6 +183,32 @@ def test_on_tries_again_while_the_old_agent_is_unloading(setup):
     assert setup.loaded() == [TARGET]
 
 
+def test_on_and_off_wait_for_a_run_that_is_still_cleaning_up(setup, monkeypatch):
+    """launchd lists the agent, and refuses to load it again, until its ended run has cleaned up."""
+    keeper, clock, state = load_keeper(), [0], {"loaded": True, "gone_at": None}
+
+    def launchctl(command, *args):
+        if state["gone_at"] is not None and clock[0] >= state["gone_at"]:
+            state.update(loaded=False, gone_at=None)
+        code = 0
+        if command == "bootout" and state["loaded"]:
+            state["gone_at"] = clock[0] + 20
+        elif command == "bootstrap":
+            code = 5 if state["loaded"] else 0
+            state["loaded"] = True
+        elif command == "print":
+            code = 0 if state["loaded"] else 113
+        return subprocess.CompletedProcess(args, code, "", "")
+
+    monkeypatch.setenv("HOME", str(setup.home))
+    monkeypatch.setattr(keeper, "launchctl", launchctl)
+    monkeypatch.setattr(keeper.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    assert keeper.on(str(setup.dir), LABEL, str(setup.installed)) == 0
+    assert setup.plist.exists() and clock[0] == 20
+    assert keeper.off(LABEL) == 0
+    assert not setup.plist.exists() and clock[0] == 40
+
+
 def test_failed_load_deletes_the_plist_and_exits_1_with_one_line(setup):
     (setup.bin / "failures").write_text("99")
     result = setup.keeper("on")
@@ -206,13 +232,17 @@ def test_off_with_nothing_loaded_succeeds(setup):
     assert result.stderr == ""
 
 
-def test_off_exits_1_with_one_line_when_the_agent_is_still_loaded(setup):
+def test_off_exits_1_with_one_line_when_the_agent_is_still_loaded(setup, monkeypatch, capsys):
     setup.keeper("on")
     (setup.bin / "stuck").touch()
-    result = setup.keeper("off")
-    assert result.returncode == 1
-    assert result.stderr.startswith(f"keeper: {LABEL} is still loaded")
-    assert result.stderr.count("\n") == 1
+    for name, value in setup.env.items():
+        monkeypatch.setenv(name, value)
+    keeper = load_keeper()
+    monkeypatch.setattr(keeper.time, "sleep", lambda seconds: None)
+    assert keeper.off(LABEL) == 1
+    error = capsys.readouterr().err
+    assert error.startswith(f"keeper: {LABEL} is still loaded")
+    assert error.count("\n") == 1
     assert not setup.plist.exists()
 
 
@@ -428,6 +458,18 @@ def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
     assert after == before
     evening.run(RESET + 600)
     assert evening.commands() == []
+
+
+def test_the_worker_of_an_order_named_like_a_second_worker_hides_no_other(evening):
+    second = evening.worker(OTHER, name="pilot-login-2", startedAt=2000)
+    evening.list(evening.worker(), second)
+    evening.cut(OTHER)
+    evening.run()
+    assert [command[2] for command in evening.commands() if command[0] == "--bg"] == [OTHER]
+    (evening.dir / "orders.md").write_text(ORDERS + "- [login-2] ease: build the second login page\n")
+    evening.list(evening.worker(), second)
+    evening.run(RESET + 60)
+    assert [command[2] for command in evening.commands() if command[0] == "--bg"] == [WORKER]
 
 
 @pytest.mark.parametrize("state", ["stopped", "done", "blocked"])
@@ -797,9 +839,31 @@ def test_a_wake_the_pilot_answered_is_completed(news):
     answer(news, 2)
     assert wakes(news, 6) == [6]
     assert news.record()["wake"]["completed"] == 1
-    # No answer since the second wake.
-    assert wakes(news, 11) == [11]
-    assert news.record()["wake"]["completed"] == 1
+
+
+@pytest.mark.parametrize("error", [None, "invalid_request"])
+def test_a_pilot_that_never_answers_or_only_errors_is_replaced_and_then_left_quiet(news, error):
+    found = []
+    for minute in range(60):
+        commands = at(news, minute)
+        found += [(minute, command[0]) for command in commands]
+        if commands:
+            update(news, session(news), status="idle")
+            if error:
+                answer(news, minute + 1, session(news), isApiErrorMessage=True, error=error)
+    # The fresh pilot gets its start and two wakes too.
+    assert found == [(1, "-p"), (6, "-p"), (11, "-p"), (16, "--bg"), (21, "-p"), (26, "-p")]
+    assert news.record()["wake"]["quiet"] is True
+
+
+def test_a_repeated_line_does_not_start_the_completed_count_again(news):
+    found = []
+    for minute in range(17):
+        found += [(minute, command[0]) for command in at(news, minute)]
+        if minute % 10 == 9:
+            with open(news.dir / "inbox.txt", "a") as file:
+                file.write(NEWS + "\n")
+    assert found == [(1, "-p"), (6, "-p"), (11, "-p"), (16, "--bg")]
 
 
 def test_a_cut_wake_is_not_completed(news):
@@ -825,7 +889,7 @@ def test_a_failed_wake_is_not_completed_and_is_tried_again_after_5_minutes(news,
     assert news.record()["wake"]["completed"] == 0
 
 
-@pytest.mark.parametrize("line, woken", [("another line", [5]), (NEWS, [5]), (None, [])])
+@pytest.mark.parametrize("line, woken", [("another line", [5]), (NEWS, []), (None, [])])
 def test_only_a_new_line_ends_the_quiet_and_starts_the_completed_count_again(news, line, woken):
     keeper = {"wake": {"session": PILOT, "lines": [NEWS], "tried_at": RESET, "sent": True, "completed": 1,
                        "fresh": True, "quiet": True}}
@@ -837,7 +901,7 @@ def test_only_a_new_line_ends_the_quiet_and_starts_the_completed_count_again(new
         (news.dir / "inbox.txt").write_text(line + "\n")
     assert wakes(news, 4, 5) == woken
     record = news.record()["wake"]
-    assert (record["completed"], record["fresh"], record["quiet"]) == (0 if line else 1, not line, not line)
+    assert (record["completed"], record["fresh"], record["quiet"]) == (0 if woken else 1, not woken, not woken)
 
 
 def test_another_pilot_starts_a_new_record(news):
@@ -970,7 +1034,8 @@ def test_other_sessions_are_never_taken_for_the_new_one_or_stopped(news):
 def test_a_cut_start_is_woken_after_the_reset_and_a_closed_one_is_replaced(news):
     close(news)
     assert at(news, 0, 1) == [START]
-    news.cut(FIRST, "five_hour", RESET + 1200)
+    answer(news, 2, FIRST, isApiErrorMessage=True, error="rate_limit",
+           quotaLimits={"resetsAt": RESET + 1200, "rateLimitType": "five_hour"})
     update(news, FIRST, status="idle")
     assert at(news, *range(2, 20)) == []
     command, = at(news, 20)
