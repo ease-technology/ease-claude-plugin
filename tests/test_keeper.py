@@ -47,6 +47,8 @@ store.write_text(json.dumps(loaded))
 # the last text of a kind repeats and a text starting with `exit ` or `hang ` also fails or never ends. The
 # kinds are agents, stop, resume (--bg --resume), start (--bg -n) and prompt (-p). It lists the sessions of
 # $CLAUDE_CONFIG_DIR/agents.json, where a stop marks its session stopped with no pid and a wake marks it busy with one.
+# A start lists a new busy session a0000001, a0000002 and so on, unless its text starts with `exit ` or `unlisted `.
+# While the file `stuck` is there, a stop changes nothing.
 FAKE_CLAUDE = """#!{python}
 import json, os, pathlib, sys, time
 
@@ -60,6 +62,8 @@ listing = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents.json"
 sessions = json.loads(listing.read_text())
 defaults = {{"agents": json.dumps(sessions), "prompt": "SENT",
             "resume": "woke session " + args[-2][:8] if len(args) > 1 else ""}}
+new_id = f"a{{sum(s['id'].startswith('a000') for s in sessions) + 1:07d}}"
+defaults["start"] = f"backgrounded: {{new_id}} (pilot)\\n  claude attach {{new_id}}"
 answers = json.loads((folder / "answers.json").read_text())
 texts = answers.get(kind) or [defaults.get(kind, "")]
 if len(texts) > 1:
@@ -69,15 +73,19 @@ text = texts[0]
 if kind == "prompt":
     print("Warning: sign in again soon", file=sys.stderr)
 print(text, flush=True)
-if text.startswith("hang "):
-    time.sleep(30)
 for session in sessions:
-    if kind == "stop" and session["id"] == args[1]:
+    if kind == "stop" and session["id"] == args[1] and not (folder / "stuck").exists():
         session.update(state="stopped", status=None, pid=None)
     if kind == "resume" and "woke session " + session["id"] in text:
         session.update(state="working", status="busy", pid=5151)
-if kind in ("stop", "resume"):
+if kind == "start" and not text.startswith(("exit ", "unlisted ")):
+    sessions.append({{"id": new_id, "sessionId": new_id + "-0000-0000-0000-000000000000", "name": args[2],
+                     "kind": "background", "cwd": os.getcwd(), "startedAt": int(time.time() * 1000),
+                     "state": "working", "status": "busy", "pid": 6161}})
+if kind in ("stop", "resume", "start"):
     listing.write_text(json.dumps(sessions))
+if text.startswith("hang "):
+    time.sleep(30)
 sys.exit(1 if text.startswith("exit ") else 0)
 """
 
@@ -411,7 +419,7 @@ def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
     after = evening.files()
     assert json.loads(after.pop("keeper.json")) == {
         "resumes": {WORKER: {"resets_at": RESET, "failures": 0, "woke_at": RESET}}, "copies": [],
-        "not_busy": 0, "no_watcher": 0, "wake": None,
+        "not_busy": 0, "no_watcher": 0, "wake": None, "pilot": None,
     }
     assert after == before
     evening.run(RESET + 600)
@@ -598,7 +606,9 @@ def test_a_timer_due_with_no_watcher_lands_once_on_the_second_run(evening, pilot
         evening.run(RESET + 60 * minute)
         assert evening.inbox() == [line]
     watcher = [sys.executable, str(KEEPER.parent / "watcher.py"), "--dir", str(evening.dir)]
-    assert subprocess.run(watcher, capture_output=True, text=True, timeout=30).stdout == line + "\n"
+    # The keeper started a new pilot when the old one was not running.
+    env = {**os.environ, "CLAUDE_CODE_SESSION_ID": (evening.dir / "pilot.session").read_text().strip()}
+    assert subprocess.run(watcher, env=env, capture_output=True, text=True, timeout=30).stdout == line + "\n"
     assert evening.inbox() == [line]
 
 
@@ -680,11 +690,11 @@ def wakes(evening, *minutes):
     return found
 
 
-def answer(evening, minute, **more):
-    """Write the pilot's last assistant line, `minute` minutes after RESET, in the transcript's own time format."""
+def answer(evening, minute, session_id=PILOT, **more):
+    """Write the session's last assistant line, `minute` minutes after RESET, in the transcript's own time format."""
     at = datetime.fromtimestamp(RESET + 60 * minute, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     line = {"type": "assistant", "timestamp": at, **more}
-    (evening.config / "projects" / "x" / f"{PILOT}.jsonl").write_text(json.dumps(line) + "\n")
+    (evening.config / "projects" / "x" / f"{session_id}.jsonl").write_text(json.dumps(line) + "\n")
 
 
 @pytest.mark.parametrize("name", ["inbox.txt", "inbox.taken"])
@@ -777,8 +787,8 @@ def test_a_failed_wake_is_not_completed_and_is_tried_again_after_5_minutes(news,
     assert news.record()["wake"]["completed"] == 0
 
 
-@pytest.mark.parametrize("line, completed", [("another line", 0), (NEWS, 0), (None, 2)])
-def test_a_new_line_starts_the_completed_count_again(news, line, completed):
+@pytest.mark.parametrize("line, woken", [("another line", [5]), (NEWS, [5]), (None, [])])
+def test_only_a_new_line_ends_the_quiet_and_starts_the_completed_count_again(news, line, woken):
     keeper = {"wake": {"session": PILOT, "lines": [NEWS], "tried_at": RESET, "sent": True, "completed": 1,
                        "fresh": True, "quiet": True}}
     (news.dir / "keeper.json").write_text(json.dumps(keeper))
@@ -787,9 +797,9 @@ def test_a_new_line_starts_the_completed_count_again(news, line, completed):
     (news.dir / "inbox.txt").rename(news.dir / "inbox.taken")
     if line:
         (news.dir / "inbox.txt").write_text(line + "\n")
-    assert wakes(news, 4, 5) == [5]
+    assert wakes(news, 4, 5) == woken
     record = news.record()["wake"]
-    assert (record["completed"], record["fresh"], record["quiet"]) == (completed, not line, not line)
+    assert (record["completed"], record["fresh"], record["quiet"]) == (0 if line else 1, not line, not line)
 
 
 def test_another_pilot_starts_a_new_record(news):
@@ -801,3 +811,268 @@ def test_another_pilot_starts_a_new_record(news):
     call, = news.commands()
     assert "uds:/tmp/cc-socks/4343.sock" in call[1]
     assert news.record()["wake"]["session"] == OTHER
+
+
+FIRST, SECOND = (f"a000000{n}-0000-0000-0000-000000000000" for n in (1, 2))
+START = ["--bg", "-n", "pilot", "--permission-mode", "auto", "/ease:pilot keeper"]
+OPUS = [*START[:-1], "--model", "opus", START[-1]]
+
+
+def close(evening, session_id=PILOT):
+    """End the session, so it is listed with no pid."""
+    update(evening, session_id, state="stopped", status=None, pid=None)
+
+
+def update(evening, session_id, **change):
+    """Change what the session list says of one session, the ones a start added included."""
+    listing = evening.config / "agents.json"
+    sessions = json.loads(listing.read_text())
+    for session in sessions:
+        if session["sessionId"] == session_id:
+            session.update(change)
+    listing.write_text(json.dumps(sessions))
+
+
+def running(evening):
+    """The ids of the listed sessions with a pid."""
+    return [s["sessionId"] for s in json.loads((evening.config / "agents.json").read_text()) if s["pid"]]
+
+
+def session(evening):
+    return (evening.dir / "pilot.session").read_text().strip()
+
+
+def at(evening, *minutes):
+    """The commands of the runs at these minutes after RESET, waits aside."""
+    for minute in minutes:
+        evening.run(RESET + 60 * minute)
+    return [command for command in evening.commands() if command[0] != "wait"]
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["ended", "not listed"])
+def test_news_and_no_running_pilot_start_one_background_pilot(news, listed):
+    close(news)
+    if not listed:
+        (news.config / "agents.json").write_text("[]")
+    assert at(news, 0) == []
+    news.run(RESET + 60)
+    call, = news.calls()
+    assert call["args"] == START
+    assert os.path.realpath(call["cwd"]) == os.path.realpath(news.ws)
+    assert call["env"]["CLAUDE_CONFIG_DIR"] == str(news.config)
+    assert "CLAUDE_CODE_SESSION_ID" not in call["env"] and "CLAUDECODE" not in call["env"]
+    assert session(news) == FIRST
+    assert json.loads((news.dir / "turn.json").read_text()) == {
+        "typed": False, "prompt_id": None, "displayed": "", "keeper": FIRST,
+    }
+    record = news.record()
+    assert record["pilot"]["id"] == FIRST[:8]
+    assert record["wake"] == {"session": FIRST, "lines": [NEWS], "tried_at": RESET + 60, "sent": True,
+                              "completed": 0, "fresh": False, "quiet": False}
+    assert not list(news.dir.glob("*.tmp"))
+    # It is busy with its first turn, then clears the news and ends.
+    assert at(news, 2, 7) == []
+    (news.dir / "inbox.txt").unlink()
+    close(news, FIRST)
+    assert at(news, 8, 9, 20) == []
+
+
+def test_no_news_or_an_account_wide_cut_starts_no_pilot(news):
+    close(news)
+    news.cut(PILOT, "five_hour", RESET + 600)
+    assert at(news, *range(10)) == []
+    assert at(news, 10) == [START]
+    close(news, FIRST)
+    (news.dir / "inbox.txt").unlink()
+    assert at(news, 15, 16, 17) == []
+
+
+def test_a_failed_start_is_tried_again_after_5_minutes(news):
+    close(news)
+    news.answers(start=["exit Not logged in", "backgrounded"])
+    assert at(news, 0, 1) == [START]
+    assert session(news) == PILOT
+    assert not (news.dir / "turn.json").exists()
+    assert (news.record()["wake"]["sent"], news.record()["wake"]["completed"]) == (False, 0)
+    assert at(news, 2, 3, 4, 5) == []
+    # The second start prints no id, so its session is found by its name.
+    assert at(news, 6) == [START]
+    assert (session(news), news.record()["pilot"]["id"]) == (FIRST, FIRST[:8])
+
+
+def test_a_start_that_times_out_still_hands_over_to_the_session_it_started(news, monkeypatch):
+    close(news)
+    news.answers(start=["hang on"])
+    news.run()
+    monkeypatch.setattr(news.keeper, "CLAUDE_TIMEOUT", 1)
+    news.run(RESET + 60)
+    assert (session(news), running(news)) == (FIRST, [FIRST])
+
+
+def test_a_new_session_that_is_never_listed_is_stopped(news):
+    close(news)
+    news.answers(start=["unlisted a0000001"])
+    news.run()
+    news.run(RESET + 60)
+    assert news.commands() == [START, *[["wait", 1]] * 9, ["stop", FIRST[:8]]]
+    assert session(news) == PILOT
+
+
+def test_other_sessions_are_never_taken_for_the_new_one_or_stopped(news):
+    close(news)
+    update(news, PILOT, name="pilot", kind="background")
+    older = news.worker(OTHER, name="pilot", startedAt=int(time.time() * 1000) - 5000)
+    listing = news.config / "agents.json"
+    listing.write_text(json.dumps([*json.loads(listing.read_text()), older]))
+    news.answers(start=["exit 22222222 is already named pilot"])
+    assert at(news, 0, 1, 6) == [START, START]
+    assert (session(news), running(news)) == (PILOT, [OTHER])
+
+
+def test_a_cut_start_is_woken_after_the_reset_and_a_closed_one_is_replaced(news):
+    close(news)
+    assert at(news, 0, 1) == [START]
+    news.cut(FIRST, "five_hour", RESET + 1200)
+    update(news, FIRST, status="idle")
+    assert at(news, *range(2, 20)) == []
+    command, = at(news, 20)
+    assert command[0] == "-p" and "uds:/tmp/cc-socks/6161.sock" in command[1]
+    assert news.record()["wake"]["completed"] == 0
+    close(news, FIRST)
+    assert at(news, 25) == [START]
+    assert (session(news), running(news)) == (SECOND, [SECOND])
+
+
+def test_the_last_started_pilot_is_stopped_before_the_next_start(news):
+    close(news)
+    assert at(news, 0, 1) == [START]
+    news.cut(FIRST, "seven_day_overage_included", RESET + 86400)
+    update(news, FIRST, status="idle")
+    (news.bin / "stuck").touch()
+    assert at(news, 5, 6, 7) == [["stop", FIRST[:8]]]
+    assert (session(news), running(news)) == (FIRST, [FIRST])
+    (news.bin / "stuck").unlink()
+    assert at(news, 11) == [["stop", FIRST[:8]], OPUS]
+    assert (session(news), running(news)) == (SECOND, [SECOND])
+
+
+def test_the_session_of_a_run_killed_during_its_start_is_stopped_before_the_next_start(news):
+    close(news)
+    began = time.time() - 300
+    (news.dir / "keeper.json").write_text(json.dumps({"pilot": {"id": None, "at": began}}))
+    left = news.worker(OTHER, name="pilot", startedAt=int(began * 1000) + 2000)
+    listing = news.config / "agents.json"
+    listing.write_text(json.dumps([*json.loads(listing.read_text()), left]))
+    assert at(news, 0, 1) == [["stop", OTHER[:8]], START]
+    assert running(news) == [FIRST]
+
+
+def test_a_run_ended_by_launchd_during_its_start_stops_the_new_session(news):
+    close(news)
+    news.run()
+    news.answers(start=["unlisted a0000001"])
+
+    def wait(seconds):
+        raise SystemExit(143)
+
+    with pytest.raises(SystemExit):
+        news.keeper.run(str(news.dir), RESET + 60, wait)
+    assert news.commands() == [START, ["stop", FIRST[:8]]]
+
+
+def test_a_fable_only_cut_starts_a_pilot_on_opus_before_the_reset_and_leaves_the_old_window(news):
+    news.cut(PILOT, "seven_day_overage_included", RESET + 86400)
+    assert at(news, 0, 1) == [OPUS]
+    assert (session(news), running(news)) == (FIRST, [PILOT, FIRST])
+
+
+def test_3_completed_wakes_give_one_fresh_pilot_then_silence_until_a_new_line(news):
+    found = []
+    for minute in range(40):
+        commands = at(news, minute)
+        found += [(minute, command[0]) for command in commands]
+        if commands:
+            update(news, session(news), status="idle")
+            answer(news, minute + 1, session(news))
+    assert found == [(1, "-p"), (6, "-p"), (11, "-p"), (16, "--bg")]
+    assert (session(news), running(news)) == (FIRST, [PILOT, FIRST])
+    record = news.record()["wake"]
+    assert (record["fresh"], record["quiet"]) == (True, True)
+    close(news, FIRST)
+    assert at(news, 40, 41, 50) == []
+    with open(news.dir / "inbox.txt", "a") as file:
+        file.write("another line\n")
+    assert at(news, 51) == [START]
+
+
+def test_a_fresh_pilot_whose_start_was_cut_is_woken_before_the_silence(news):
+    wake = {"session": PILOT, "lines": [NEWS], "tried_at": RESET, "sent": False, "completed": 3,
+            "fresh": False, "quiet": False}
+    (news.dir / "keeper.json").write_text(json.dumps({"wake": wake}))
+    news.answers(start=["exit 1", ""])
+    assert at(news, 4, 5, 10) == [START, START]
+    assert news.record()["wake"]["fresh"] is True
+    update(news, FIRST, status="idle")
+    news.cut(FIRST, "five_hour", RESET + 1200)
+    assert [command[0] for command in at(news, 15, 16, 20)] == ["-p"]
+    answer(news, 21, FIRST)
+    assert at(news, 25, 30) == []
+    assert news.record()["wake"]["quiet"] is True
+
+
+def test_the_old_window_takes_no_news_and_its_watcher_exits(news, start):
+    (news.dir / "inbox.txt").rename(news.dir / "inbox.taken")
+    news.cut(PILOT, "seven_day_overage_included")
+    script = str(KEEPER.parent / "watcher.py")
+    old = start(script, "--dir", str(news.dir), "--interval", "1")
+    deadline = time.time() + 30
+    while not (news.dir / "watcher-state.json").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert at(news, 0, 1) == [OPUS]
+    assert old.wait(timeout=30) == 0
+    (news.dir / "watcher.pid").unlink()
+    assert start(script, "--dir", str(news.dir)).wait(timeout=30) == 0
+    assert not (news.dir / "watcher.pid").exists()
+    before = news.files()
+    outbox = [sys.executable, str(KEEPER.parent / "outbox.py"), "--dir", str(news.dir), "take"]
+    result = subprocess.run(outbox, capture_output=True, text=True)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert news.files() == before
+
+
+def test_the_first_turn_of_the_new_pilot_closes_no_news(news):
+    (news.dir / "orders.md").write_text("## 1. Login page\n")
+    item = {"ref": "r1", "kind": "result", "item": "Login page", "text": "The PR is ready", "reason": "Merge it.",
+            "state": "open", "at": "2026-12-29T19:00:00+00:00", "pushed": True, "shown": False}
+    (news.dir / "outbox.json").write_text(json.dumps({"items": [item]}))
+    close(news)
+    assert at(news, 0, 1) == [START]
+    hook = {"session_id": session(news), "hook_event_name": "Stop", "prompt_id": "p1", "stop_hook_active": False,
+            "last_assistant_message": "🔳 1 Login page: The PR is ready"}
+    outbox = [sys.executable, str(KEEPER.parent / "outbox.py"), "--dir", str(news.dir), "stop-check"]
+    result = subprocess.run(outbox, input=json.dumps(hook), capture_output=True, text=True)
+    assert (result.returncode, result.stdout) == (0, "")
+    item, = json.loads((news.dir / "outbox.json").read_text())["items"]
+    assert (item["state"], item["shown"]) == ("open", True)
+
+
+@pytest.mark.parametrize("content", [None, OTHER + "\n"], ids=["removed", "changed"])
+def test_a_pilot_session_that_changes_during_the_start_stays_and_the_new_session_is_stopped(
+        news, monkeypatch, content):
+    close(news)
+    news.run()
+    path = news.dir / "pilot.session"
+    real = news.keeper.claude
+
+    def claude(cwd, config_dir, *args, **options):
+        result = real(cwd, config_dir, *args, **options)
+        if args[0] == "--bg":
+            path.write_text(content) if content else path.unlink()
+        return result
+
+    monkeypatch.setattr(news.keeper, "claude", claude)
+    news.run(RESET + 60)
+    assert news.commands() == [START, ["stop", FIRST[:8]]]
+    assert running(news) == []
+    assert (path.read_text() if path.exists() else None) == content
+    assert not (news.dir / "turn.json").exists()

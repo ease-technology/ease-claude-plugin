@@ -47,10 +47,13 @@ working, even when its listed state is still an ended one.
 The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
   {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>],
    "not_busy": <keeper runs in a row>, "no_watcher": <keeper runs in a row>,
-   "wake": null or {"session", "lines", "tried_at", "sent", "completed", "fresh", "quiet"}}.
-`wake` is about the news that waits for the pilot `session`: its lines, the time of the last try to wake the
-pilot, whether that wake was sent, and how many completed wakes left those lines waiting. `fresh` and `quiet`
-are false until a fresh pilot was started for those lines and until the keeper gave up on them.
+   "wake": null or {"session", "lines", "tried_at", "sent", "completed", "fresh", "quiet"},
+   "pilot": null or {"id", "at"}}.
+`wake` is about the news that waits for the pilot `session`: its lines, the time of the last try to wake or
+start a pilot, whether that try worked, and how many completed ones left those lines waiting. `fresh` and
+`quiet` are false until completed wakes that did not help led to a fresh pilot, which starts the count again,
+and until the keeper gave up on those lines. `pilot` is the last pilot the keeper started: its 8-character id,
+null while it is not known, and the time of that start.
 A cut session with 3 failures for the resetsAt of its cut is no longer limited but ended, with its listed
 state or, when that is not an ended one, idle. That is news once, as `session <name> (<id>) is <state>: its
 resume after the limit failed 3 times`. A session whose id starts with one of `copies` is a copy a failed
@@ -280,7 +283,7 @@ def account_reset(config_dir, session_id):
 
 def load_keeper(folder):
     """The keeper's record in keeper.json, empty when the file is missing or unreadable."""
-    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0, "wake": None}
+    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0, "wake": None, "pilot": None}
     return {**empty, **(load_saved(os.path.join(folder, "keeper.json")) or {})}
 
 

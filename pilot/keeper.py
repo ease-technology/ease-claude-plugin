@@ -36,6 +36,15 @@ It was sent when claude exits 0 and its answer starts with SENT, and it is compl
 assistant line is later than the wake and is not an API error. The completed wakes are counted until a new line
 arrives.
 
+In place of the wake, the part starts a fresh pilot, a background session named `pilot`, when the pilot is not
+running, when the Fable-only limit cut it (the new one then runs on Opus and no reset is waited for), or when 3
+completed wakes left the same lines waiting. A start is a try like a wake. When the pilot of that last case
+completes its start or a later wake and the lines still wait, the keeper is quiet until a new line arrives.
+
+A start first stops the last pilot the keeper started, when it still runs, and gives up when that fails. No
+other session is ever stopped, so an old window stays open. pilot.session gets the new session's id only while
+it still holds the old one. In every other case, also when launchd ends the run, the new session is stopped.
+
 Standard library only, and valid on Python 3.9.
 """
 import argparse
@@ -63,12 +72,17 @@ CLAUDE_TIMEOUT = 60
 STOP_WAIT = 10  # a stop finishes after `claude stop` returns
 WOKE_WAIT = 5 * 60
 QUIET_RUNS = 2  # one run can fall in the short gap between two turns or two watchers
-WAKE_WAIT = 5 * 60  # between two tries to wake the pilot
+WAKE_WAIT = 5 * 60  # between two tries to wake or start a pilot
+WAKES = 3  # completed wakes that leave the same lines waiting, before a fresh pilot
+FIND_TRIES = 10  # looks for the new session in the session list, a second apart
+START_WINDOW = CLAUDE_TIMEOUT + FIND_TRIES  # seconds in which the session of a start with no known id began
+FABLE_LIMIT = "seven_day_overage_included"
 WAKE = (
     "Send one message with the SendMessage tool. The recipient is exactly `{address}`; use no other recipient, "
     "also when the send fails. The message is exactly `ease pilot backstop tick: run the pilot's wake steps`. "
     "Then answer with only SENT when the tool sent it, or with `Not sent.` and the exact error when it did not."
 )
+START = "/ease:pilot keeper"
 GO_ON = (
     "A usage limit cut this session, and that limit has now reset. Go on with your order from where you stopped: "
     "check what the interrupted step left behind, finish that step, and continue."
@@ -302,15 +316,121 @@ def answered(config_dir, session_id, since):
     return not line.get("isApiErrorMessage") and watcher.later(at, datetime.fromtimestamp(since, timezone.utc))
 
 
-def deliver_news(folder, workspace, pilot_id, pilot, now):
-    """Wake the pilot when news waits and a try is due. `pilot` is its running session, or None."""
+def running(sessions, session_id):
+    """The listed session with that full id when it runs, or None."""
+    return next((s for s in sessions if s["sessionId"] == session_id and s.get("pid")), None)
+
+
+def listed_id(session):
+    """The session's 8-character id, which `claude stop` takes."""
+    return session.get("id") or session["sessionId"][:8]
+
+
+def started_session(sessions, start):
+    """The session of `start`, the keeper's last start of a pilot as keeper.json holds it, or None.
+
+    A start whose output gave no id, or that was killed, is found by its name and the time it began."""
+    for s in sessions if start else []:
+        if s.get("kind") != "background":
+            continue
+        if start["id"]:
+            if listed_id(s) == start["id"]:
+                return s
+        elif s.get("name") == "pilot" and 0 <= (s.get("startedAt") or 0) / 1000 - start["at"] <= START_WINDOW:
+            return s
+    return None
+
+
+def stop_last_pilot(workspace, keeper, sessions, wait):
+    """Stop the last pilot the keeper started, when it still runs. Returns the sessions listed after that, or
+    None when it may still run."""
     config_dir = os.path.expanduser(workspace["config_dir"])
+    last = started_session(sessions, keeper["pilot"])
+    if not last or not last.get("pid"):
+        return sessions
+    claude(os.path.expanduser(workspace["path"]), config_dir, "stop", listed_id(last))
+    wait(STOP_WAIT)
+    sessions = watcher.read_sessions(config_dir)
+    if sessions is None or (started_session(sessions, keeper["pilot"]) or {}).get("pid"):
+        log(f"no pilot was started: the last one ({listed_id(last)}) did not stop")
+        return None
+    return sessions
+
+
+def hand_over(folder, new_id):
+    """Make `new_id` the pilot. turn.json comes first, so its first turn is never read as typed by Juan."""
+    watcher.save(folder, {"typed": False, "prompt_id": None, "displayed": "", "keeper": new_id}, "turn.json")
+    path = os.path.join(folder, "pilot.session")
+    with open(path + ".tmp", "w") as file:
+        file.write(new_id + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def start_pilot(folder, workspace, keeper, pilot_id, sessions, model, wait):
+    """Start a background pilot in place of `pilot_id`. Returns its full id, or None when it did not take over.
+
+    `keeper` is the loaded record, `sessions` the listed ones and `model` the extra model options."""
+    path, config_dir = os.path.expanduser(workspace["path"]), os.path.expanduser(workspace["config_dir"])
+    sessions = stop_last_pilot(workspace, keeper, sessions, wait)
+    if sessions is None or not may_act(folder) or pilot_session(folder) != pilot_id:
+        return None
+    known = {listed_id(s) for s in sessions}
+    # Saved before the command, so a later run also finds the session of a run killed during it.
+    start = keeper["pilot"] = {"id": None, "at": time.time()}
+    watcher.save(folder, keeper, "keeper.json")
+
+    def find():
+        session = started_session(watcher.listed_sessions(config_dir), start)
+        if session and not start["id"]:
+            start["id"] = listed_id(session)
+            watcher.save(folder, keeper, "keeper.json")
+        return session
+
+    session, output = None, ""
+    try:
+        _, output = claude(path, config_dir, "--bg", "-n", "pilot", "--permission-mode", "auto", *model, START)
+        start["id"] = next((short for short in SHORT_ID.findall(output) if short not in known), None)
+        watcher.save(folder, keeper, "keeper.json")
+        for attempt in range(FIND_TRIES):
+            if attempt:
+                wait(1)
+            session = find()
+            if session:
+                break
+        if session and pilot_session(folder) == pilot_id:
+            hand_over(folder, session["sessionId"])
+            return session["sessionId"]
+        return None
+    finally:  # also on the SystemExit of terminate, when `/ease:pilot stop` unloads the agent during a start
+        if not session or pilot_session(folder) != session["sessionId"]:
+            log(f"the new pilot ({start['id']}) did not take over: {' '.join(output.split())}")
+            if start["id"] or find():
+                claude(path, config_dir, "stop", start["id"])
+
+
+def wake_pilot(workspace, pilot):
+    """Send the running pilot one message through a short haiku session. Returns whether it was sent."""
+    ok, output = claude(
+        os.path.expanduser(workspace["path"]), os.path.expanduser(workspace["config_dir"]),
+        "-p", WAKE.format(address=f"uds:/tmp/cc-socks/{pilot['pid']}.sock"),
+        "--model", "haiku", "--no-session-persistence", "--allowedTools", "SendMessage,ListAgents", stderr=None,
+    )
+    sent = ok and output.strip().startswith("SENT")
+    if not sent:
+        log(f"the pilot ({pilot['sessionId']}) was not woken: {' '.join(output.split())}")
+    return sent
+
+
+def deliver_news(folder, workspace, pilot_id, sessions, now, wait):
+    """Wake the pilot, or start a fresh one, when news waits and a try is due."""
+    config_dir = os.path.expanduser(workspace["config_dir"])
+    pilot = running(sessions, pilot_id)
     keeper = watcher.load_keeper(folder)
     before = keeper["wake"]
     record = keeper["wake"] = wake_record(before, pilot_id, waiting_news(folder))
     if record != before:
         watcher.save(folder, keeper, "keeper.json")
-    if not record or not pilot or keeper["not_busy"] < QUIET_RUNS:
+    if not record or record["quiet"] or keeper["not_busy"] < QUIET_RUNS:
         return
     if record["tried_at"] is not None and now - record["tried_at"] < WAKE_WAIT:
         return
@@ -320,19 +440,26 @@ def deliver_news(folder, workspace, pilot_id, pilot, now):
         return
     if record["sent"] and answered(config_dir, pilot_id, record["tried_at"]):
         record["completed"] += 1
-    # Saved before the wake too, so a run killed during it still counts as a try.
+    if record["fresh"] and record["completed"]:
+        record.update(sent=False, quiet=True)
+        watcher.save(folder, keeper, "keeper.json")
+        log("a fresh pilot left the same news waiting; the keeper is quiet until a new line arrives")
+        return
+    # Saved before the try too, so a run killed during it still counts as one.
     record.update(tried_at=now, sent=False)
     watcher.save(folder, keeper, "keeper.json")
-    ok, output = claude(
-        os.path.expanduser(workspace["path"]), config_dir,
-        "-p", WAKE.format(address=f"uds:/tmp/cc-socks/{pilot['pid']}.sock"),
-        "--model", "haiku", "--no-session-persistence", "--allowedTools", "SendMessage,ListAgents", stderr=None,
-    )
-    if ok and output.strip().startswith("SENT"):
-        record["sent"] = True
-        watcher.save(folder, keeper, "keeper.json")
+    fable_cut = (watcher.cut(config_dir, pilot_id) or (None,))[0] == FABLE_LIMIT
+    stuck = record["completed"] >= WAKES
+    if pilot and not fable_cut and not stuck:
+        record["sent"] = wake_pilot(workspace, pilot)
     else:
-        log(f"the pilot ({pilot_id}) was not woken: {' '.join(output.split())}")
+        model = ["--model", "opus"] if fable_cut else []
+        new_id = start_pilot(folder, workspace, keeper, pilot_id, sessions, model, wait)
+        if new_id:
+            record.update(session=new_id, sent=True)
+            if stuck:
+                record.update(completed=0, fresh=True)
+    watcher.save(folder, keeper, "keeper.json")
 
 
 def tend_pilot(folder, now, wait):
@@ -342,7 +469,7 @@ def tend_pilot(folder, now, wait):
     if not may_act(folder):
         return
     pilot_id = pilot_session(folder)
-    pilot = next((s for s in sessions or [] if s["sessionId"] == pilot_id and s.get("pid")), None)
+    pilot = running(sessions or [], pilot_id)
     busy = pilot and pilot.get("status") == "busy"
     keeper = watcher.load_keeper(folder)
     before = keeper["not_busy"], keeper["no_watcher"]
@@ -354,7 +481,7 @@ def tend_pilot(folder, now, wait):
     if no_watcher >= QUIET_RUNS:
         watcher.poll_once(folder, set(), now)
     if sessions is not None:
-        deliver_news(folder, ease, pilot_id, pilot, now)
+        deliver_news(folder, ease, pilot_id, sessions, now, wait)
 
 
 def run(folder, now=None, wait=time.sleep):
