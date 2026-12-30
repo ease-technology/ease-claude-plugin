@@ -45,7 +45,8 @@ Fable-only `seven_day_overage_included`, changes nothing. A busy session with su
 working, even when its listed state is still an ended one.
 
 The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
-  {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>]}.
+  {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>],
+   "not_busy": <keeper runs in a row>, "no_watcher": <keeper runs in a row>}.
 A cut session with 3 failures for the resetsAt of its cut is no longer limited but ended, with its listed
 state or, when that is not an ended one, idle. That is news once, as `session <name> (<id>) is <state>: its
 resume after the limit failed 3 times`. A session whose id starts with one of `copies` is a copy a failed
@@ -270,7 +271,8 @@ def account_reset(config_dir, session_id):
 
 def load_keeper(folder):
     """The keeper's record in keeper.json, empty when the file is missing or unreadable."""
-    return {"resumes": {}, "copies": [], **(load_saved(os.path.join(folder, "keeper.json")) or {})}
+    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0}
+    return {**empty, **(load_saved(os.path.join(folder, "keeper.json")) or {})}
 
 
 def gave_up(keeper, session_id, resets_at):

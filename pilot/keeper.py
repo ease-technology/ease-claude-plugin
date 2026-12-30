@@ -19,9 +19,14 @@ The worker part resumes each limited worker, as watcher.py defines it, once the 
 passed. It stops the worker first unless it is listed as stopped, because resuming a running session starts a
 copy. The resume worked when claude prints `woke session <id>`; the worker is then left alone for 5 minutes,
 and being on the same cut after that is a failure. Any other output, an error or a timeout is a failure too,
-and a copy it started is recorded and stopped. A failure is tried again, on a later run when the command
-itself failed, until the third one for the same resetsAt; the watcher's poll then reports the worker. The
-record is <dir>/keeper.json, whose shape is in watcher.py.
+and a copy it started is recorded and stopped, again on every later run that still finds it running. A failure
+is tried again, on a later run when the command itself failed, until the third one for the same resetsAt; the
+watcher's poll then reports the worker. The record is <dir>/keeper.json, whose shape is in watcher.py.
+
+The pilot part finds the pilot's session in the workspace named `ease`. From the second run in a row on with
+the pilot not busy and no watcher running, it does the watcher's poll, so a timer still lands in inbox.txt.
+A watcher runs only when the process of <dir>/watcher.pid is a watcher.py of this folder. When the sessions
+cannot be read, the part only sets its counts back to 0.
 
 Standard library only, and valid on Python 3.9.
 """
@@ -48,6 +53,7 @@ TRIES = 5  # launchd can still be unloading the agent when bootout returns, so o
 CLAUDE_TIMEOUT = 60
 STOP_WAIT = 10  # a stop finishes after `claude stop` returns
 WOKE_WAIT = 5 * 60
+QUIET_RUNS = 2  # one run can fall in the short gap between two turns or two watchers
 GO_ON = (
     "A usage limit cut this session, and that limit has now reset. Go on with your order from where you stopped: "
     "check what the interrupted step left behind, finish that step, and continue."
@@ -219,20 +225,55 @@ def resume_worker(folder, worker, known, now, wait):
             claude(cwd, config_dir, "stop", copy)
 
 
+def load_workspaces(folder):
+    return json.loads(watcher.read(os.path.join(folder, "workspaces.json")))["workspaces"]
+
+
 def resume_workers(folder, now, wait):
     """The worker part of a run."""
-    workspaces = json.loads(watcher.read(os.path.join(folder, "workspaces.json")))["workspaces"]
-    config_dirs = [os.path.expanduser(workspace["config_dir"]) for workspace in workspaces]
+    config_dirs = [os.path.expanduser(workspace["config_dir"]) for workspace in load_workspaces(folder)]
     listed = [(config_dir, s) for config_dir in config_dirs for s in watcher.listed_sessions(config_dir)]
     known = {short for _, s in listed for short in (s.get("id"), s["sessionId"][:8])}
+    keeper = watcher.load_keeper(folder)
+    for config_dir, s in listed:
+        if watcher.is_copy(keeper, s["sessionId"]) and s.get("state") != "stopped" and may_act(folder):
+            claude(s.get("cwd"), config_dir, "stop", s.get("id") or s["sessionId"][:8])
     orders = watcher.read(os.path.join(folder, "orders.md"))
-    for worker in watcher.limited_workers(orders, listed, watcher.load_keeper(folder)):
+    for worker in watcher.limited_workers(orders, listed, keeper):
         if worker["resetsAt"] <= now:
             resume_worker(folder, worker, known, now, wait)
 
 
+def watcher_runs(folder):
+    """True when the process of watcher.pid is alive and is a watcher of this folder.
+
+    A pid left behind can belong to any other process by now, so its command is read too."""
+    pid = watcher.read(os.path.join(folder, "watcher.pid")).strip()
+    if not pid.isdigit():
+        return False
+    command = subprocess.run(
+        ["ps", "-ww", "-p", pid, "-o", "command="], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    ).stdout
+    return "watcher.py" in command and bool(re.search(re.escape(folder) + r"/?(\s|$)", command))
+
+
 def tend_pilot(folder, now, wait):
-    """The pilot part of a run. It has nothing to do yet."""
+    """The pilot part of a run."""
+    ease = next(workspace for workspace in load_workspaces(folder) if workspace["name"] == "ease")
+    sessions = watcher.read_sessions(os.path.expanduser(ease["config_dir"]))
+    if not may_act(folder):
+        return
+    pilot_id = pilot_session(folder)
+    busy = any(s["sessionId"] == pilot_id and s.get("pid") and s.get("status") == "busy" for s in sessions or [])
+    keeper = watcher.load_keeper(folder)
+    before = keeper["not_busy"], keeper["no_watcher"]
+    not_busy = 0 if sessions is None or busy else before[0] + 1
+    no_watcher = 0 if not not_busy or watcher_runs(folder) else before[1] + 1
+    if (not_busy, no_watcher) != before:
+        keeper.update(not_busy=not_busy, no_watcher=no_watcher)
+        watcher.save(folder, keeper, "keeper.json")
+    if no_watcher >= QUIET_RUNS:
+        watcher.poll_once(folder, set(), now)
 
 
 def run(folder, now=None, wait=time.sleep):

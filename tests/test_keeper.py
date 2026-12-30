@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -236,7 +237,7 @@ def test_a_raised_error_is_on_stderr_with_its_time(setup):
     assert setup.plist.read_bytes() == before
 
 
-@pytest.mark.parametrize("content", [None, "", "99999999-9999-9999-9999-999999999999\n"])
+@pytest.mark.parametrize("content", [None, ""])
 def test_run_is_silent_and_changes_nothing(setup, content):
     if content is not None:
         (setup.dir / "pilot.session").write_text(content)
@@ -269,11 +270,12 @@ WORKER = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
 RESET = 1798570800
 COPY = "note: session 11111111 is already running in the background, so this started a copy as abcdef12."
-ORDERS = "# Orders\n## 1. Login page\n- [login] ws: build the login page\n"
+ORDERS = "# Orders\n## 1. Login page\n- [login] ease: build the login page\n"
 
 
 class Evening(Setup):
-    """A pilot folder with one workspace and one order, whose worker a 5-hour limit cut, on a set clock."""
+    """A pilot folder with one workspace, a busy pilot and one order, whose worker a 5-hour limit cut, on a set
+    clock."""
 
     def __init__(self, root, monkeypatch):
         super().__init__(root)
@@ -286,10 +288,11 @@ class Evening(Setup):
         script.write_text(FAKE_CLAUDE.format(python=sys.executable))
         script.chmod(0o755)
         self.answers()
-        workspace = {"name": "ws", "path": str(self.ws), "config_dir": "~/config"}
+        workspace = {"name": "ease", "path": str(self.ws), "config_dir": "~/config"}
         (self.dir / "workspaces.json").write_text(json.dumps({"workspaces": [workspace]}))
         (self.dir / "pilot.session").write_text(PILOT + "\n")
         (self.dir / "orders.md").write_text(ORDERS)
+        self.pilot = self.worker(PILOT, name="pilot", kind="interactive", status="busy", pid=4242)
         self.list(self.worker())
         self.cut(WORKER)
         self.clean = {**self.env, "USER": "juan", "LOGNAME": "juan"}
@@ -304,7 +307,16 @@ class Evening(Setup):
                 "cwd": str(self.ws), "startedAt": 1000, "state": "working", "status": "idle", **more}
 
     def list(self, *sessions):
-        (self.config / "agents.json").write_text(json.dumps(sessions))
+        """List the pilot and `sessions`."""
+        (self.config / "agents.json").write_text(json.dumps([self.pilot, *sessions]))
+
+    def rest(self, **pilot):
+        """Leave only the pilot, not busy, with no order and a once timer due at RESET."""
+        self.pilot.update(status="idle", **pilot)
+        self.list()
+        (self.dir / "orders.md").write_text("")
+        due = datetime.fromtimestamp(RESET).strftime("%Y-%m-%d %H:%M")
+        (self.dir / "timers.md").write_text(f"- [report] once {due} ease: send the report\n")
 
     def cut(self, session_id, kind="five_hour", resets_at=RESET):
         line = {"type": "assistant", "error": "rate_limit", "isApiErrorMessage": True,
@@ -337,6 +349,9 @@ class Evening(Setup):
     def poll(self):
         """One watcher poll. Returns every inbox line so far."""
         self.keeper.watcher.poll_once(str(self.dir), set())
+        return self.inbox()
+
+    def inbox(self):
         path = self.dir / "inbox.txt"
         return path.read_text().splitlines() if path.exists() else []
 
@@ -392,6 +407,7 @@ def test_a_worker_is_resumed_under_its_own_id_once_its_limit_reset(evening):
     after = evening.files()
     assert json.loads(after.pop("keeper.json")) == {
         "resumes": {WORKER: {"resets_at": RESET, "failures": 0, "woke_at": RESET}}, "copies": [],
+        "not_busy": 0, "no_watcher": 0,
     }
     assert after == before
     evening.run(RESET + 600)
@@ -440,15 +456,27 @@ def test_a_copy_is_stopped_and_ignored_and_3_failures_give_one_line(evening):
     copy = evening.worker("abcdef12-0000-0000-0000-000000000000", startedAt=2000)
     evening.cut(copy["sessionId"])
     evening.list(evening.worker(state="stopped", status=None), copy)
-    for minute in (1, 2):
+    for minute, stops in ((1, [["stop", "abcdef12"]]), (2, [])):
         assert evening.poll() == []
         evening.run(RESET + 60 * minute)
-        assert evening.commands() == [resume(evening)]
+        assert evening.commands() == [*stops, resume(evening)]
     line = f"session pilot-login ({WORKER}) is stopped: its resume after the limit failed 3 times"
     assert evening.poll() == [line]
     evening.run(RESET + 180)
     assert evening.commands() == []
     assert [found for found in evening.poll() if found.startswith("session ")] == [line]
+
+
+def test_a_copy_whose_first_stop_failed_is_stopped_on_the_next_run(evening):
+    evening.answers(resume=[COPY, "woke session 11111111"], stop=["", "exit 1", ""])
+    evening.run()
+    assert evening.commands() == [STOP, WAIT, resume(evening), ["stop", "abcdef12"]]
+    copy = evening.worker("abcdef12-0000-0000-0000-000000000000", startedAt=2000, status="busy")
+    evening.list(evening.worker(state="stopped", status=None), copy)
+    evening.run(RESET + 60)
+    assert evening.commands() == [["stop", "abcdef12"], resume(evening)]
+    evening.run(RESET + 120)
+    assert evening.commands() == []
 
 
 def test_the_third_failure_after_a_wake_gives_no_other_resume(evening):
@@ -526,3 +554,88 @@ def test_an_error_in_one_part_is_logged_and_the_other_part_still_runs(evening, m
     monkeypatch.setattr(evening.keeper, "tend_pilot", fail)
     assert evening.run() == 1
     assert evening.commands() == [STOP, WAIT, resume(evening)]
+
+
+@pytest.fixture
+def start():
+    """Start a process that is killed after the test."""
+    started = []
+
+    def popen(*args):
+        started.append(subprocess.Popen([sys.executable, *args], stdout=subprocess.DEVNULL))
+        return started[-1]
+
+    yield popen
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("pilot", [{}, {"pid": None}])
+def test_a_timer_due_with_no_watcher_lands_once_on_the_second_run(evening, pilot):
+    evening.rest(**pilot)
+    line = "timer [report] fired at " + datetime.fromtimestamp(RESET + 60).strftime("%Y-%m-%d %H:%M")
+    evening.run()
+    assert evening.inbox() == []
+    for minute in (1, 2, 3):
+        evening.run(RESET + 60 * minute)
+        assert evening.inbox() == [line]
+    watcher = [sys.executable, str(KEEPER.parent / "watcher.py"), "--dir", str(evening.dir)]
+    assert subprocess.run(watcher, capture_output=True, text=True, timeout=30).stdout == line + "\n"
+    assert evening.inbox() == [line]
+
+
+@pytest.mark.parametrize("script, suffix", [("other.py", ""), ("watcher.py", "-2")])
+def test_a_watcher_pid_of_another_process_counts_as_no_watcher(evening, start, script, suffix):
+    evening.rest()
+    other = start("-c", "import time; time.sleep(60)", script, "--dir", f"{evening.dir}{suffix}")
+    (evening.dir / "watcher.pid").write_text(f"{other.pid}\n")
+    evening.run()
+    evening.run(RESET + 60)
+    assert len(evening.inbox()) == 1
+
+
+def test_a_running_watcher_gives_no_keeper_poll_and_a_dead_one_does(evening, start):
+    evening.rest()
+    timers = evening.dir / "timers.md"
+    text = timers.read_text()
+    timers.unlink()
+    process = start(str(KEEPER.parent / "watcher.py"), "--dir", str(evening.dir))
+    deadline = time.time() + 30
+    while not (evening.dir / "watcher-state.json").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    timers.write_text(text)
+    for minute in range(3):
+        evening.run(RESET + 60 * minute)
+    assert process.poll() is None
+    assert evening.inbox() == []
+    assert (evening.record()["not_busy"], evening.record()["no_watcher"]) == (3, 0)
+    process.kill()
+    process.wait()
+    evening.run(RESET + 180)
+    assert evening.inbox() == []
+    evening.run(RESET + 240)
+    assert len(evening.inbox()) == 1
+
+
+@pytest.mark.parametrize("why", ["busy", "failed read"])
+def test_a_busy_pilot_or_a_failed_read_gives_no_poll_and_starts_the_count_again(evening, why):
+    evening.rest()
+    evening.run()
+    assert (evening.record()["not_busy"], evening.record()["no_watcher"]) == (1, 1)
+    if why == "busy":
+        evening.pilot["status"] = "busy"
+        evening.list()
+    else:
+        evening.answers(agents=["exit 1"])
+    for minute in (1, 2, 3):
+        evening.run(RESET + 60 * minute)
+        assert (evening.record()["not_busy"], evening.record()["no_watcher"]) == (0, 0)
+    evening.answers()
+    evening.pilot["status"] = "idle"
+    evening.list()
+    evening.run(RESET + 240)
+    assert evening.inbox() == []
+    assert not (evening.dir / "watcher-state.json").exists()
+    evening.run(RESET + 300)
+    assert len(evening.inbox()) == 1
