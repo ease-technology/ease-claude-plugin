@@ -275,3 +275,25 @@ peer check one, reply with the word OK
 
 Observed earlier the same day: after `claude stop` and `claude --bg --resume <id>`, the session kept
 its id but its skill hooks no longer ran.
+
+## Real run of the keeper
+
+Done on 2026-12-30 with Claude Code 2.1.358: this checkout's keeper under launchd, with the label
+`technology.ease.pilot-keeper-test`, a temporary pilot folder, no watcher, and an idle haiku background session
+with its tools off as the pilot. A `claude` wrapper refused `-n pilot`.
+
+| Time | What happened |
+| --- | --- |
+| 13:17:19 | `on` exited 0, with a `once 2026-12-30 13:20` timer |
+| 13:20:20 | `timer [keeper-test] fired at 2026-12-30 13:20` landed in `inbox.txt`, once, and the wake began |
+| 13:20:24 | the message reached the session |
+| 13:20:26 | the session answered |
+| 13:20:30 | `off` exited 0, after one wake |
+
+- Nothing was left behind: `launchctl print` does not find the label, and the plist, the session in
+  `claude agents` and the folder are gone.
+- The session, which had not loaded the pilot skill, answered that it does not run the wake steps because the
+  message came from another session. So SKILL.md now says that the keeper's wake arrives that way and counts as
+  the backstop's own tick. A session with the pilot skill was not part of this run.
+- `keeper.log` held only Claude's warning that this sign-in can end from now until 2027-01-01. The keeper can wake,
+  start and resume nothing after the sign-in ends, until `claude auth login`.

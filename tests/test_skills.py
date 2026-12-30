@@ -403,6 +403,8 @@ def test_pilot_skill_leaves_limited_workers_to_the_keeper():
     in_order(
         waking,
         "The keeper, `pilot/keeper.py`, is a script that launchd runs every minute",
+        "arrives as a message from another Claude session that holds `ease pilot backstop tick`",
+        "handle it as the backstop's own tick",
         "A worker whose state in `watcher-state.json` is `limited`",
         "`limited` is not an ended state",
         "Never stop it, never replace it, and never write a `# waits until` line or a timer for it.",

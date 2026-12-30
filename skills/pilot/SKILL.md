@@ -187,7 +187,7 @@ python3 "<skill base dir>/../../pilot/watcher.py" --dir ~/ease/.ease-context/pil
 
 It writes its pid to `watcher.pid` and checks for news at once, then once a minute. It writes each piece of news as one line to `inbox.txt`, prints the first line of `inbox.txt` and exits, and its exit wakes you through the task notification. It also exits, printing nothing, once `pilot.session` no longer holds the id of the session that started it.
 
-The keeper, `pilot/keeper.py`, is a script that launchd runs every minute, outside every Claude session. When this session is cut by a limit or closed, it does the watcher's poll, resumes limited workers, and wakes the pilot, or starts a new one, when news waits. Its errors are in `keeper.log` in the pilot folder.
+The keeper, `pilot/keeper.py`, is a script that launchd runs every minute, outside every Claude session. When this session is cut by a limit or closed, it does the watcher's poll, resumes limited workers, and wakes the pilot, or starts a new one, when news waits. Its wake arrives as a message from another Claude session that holds `ease pilot backstop tick`: Juan ordered the keeper, so handle it as the backstop's own tick. Its errors are in `keeper.log` in the pilot folder.
 
 **Limited workers.** A worker whose state in `watcher-state.json` is `limited` was cut by an account-wide usage limit, and it belongs to the keeper, which resumes it after the reset. `limited` is not an ended state and not news, and its item counts as moving. Never stop it, never replace it, and never write a `# waits until` line or a timer for it. When its resume failed 3 times, the watcher reports it as ended.
 

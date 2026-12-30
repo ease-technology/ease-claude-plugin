@@ -835,7 +835,7 @@ def update(evening, session_id, **change):
 
 def running(evening):
     """The ids of the listed sessions with a pid."""
-    return [s["sessionId"] for s in json.loads((evening.config / "agents.json").read_text()) if s["pid"]]
+    return [s["sessionId"] for s in json.loads((evening.config / "agents.json").read_text()) if s.get("pid")]
 
 
 def session(evening):
@@ -1076,3 +1076,144 @@ def test_a_pilot_session_that_changes_during_the_start_stays_and_the_new_session
     assert running(news) == []
     assert (path.read_text() if path.exists() else None) == content
     assert not (news.dir / "turn.json").exists()
+
+
+# The whole evening: the keeper every minute, the real watcher and outbox code, and a pilot that takes its news
+
+
+def transcript(evening, session_id, line):
+    with open(evening.config / "projects" / "x" / f"{session_id}.jsonl", "a") as file:
+        file.write(json.dumps(line) + "\n")
+
+
+def outbox(evening, session_id, command, hook=None):
+    """Run outbox.py as the pilot's session does. Returns what it printed."""
+    result = subprocess.run(
+        [sys.executable, str(KEEPER.parent / "outbox.py"), "--dir", str(evening.dir), command],
+        input=json.dumps(hook or {}), capture_output=True, text=True,
+        env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id},
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def take(evening, prompt_id):
+    """The pilot begins the turn `prompt_id` and takes the news. Returns the lines it got."""
+    transcript(evening, session(evening), {"type": "user", "promptId": prompt_id})
+    return outbox(evening, session(evening), "take").splitlines()
+
+
+def end_turn(evening, prompt_id, now):
+    """The pilot's turn ends normally at `now`, which leaves it idle."""
+    at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    transcript(evening, session(evening), {"type": "assistant", "timestamp": at})
+    hook = {"session_id": session(evening), "hook_event_name": "Stop", "prompt_id": prompt_id}
+    assert outbox(evening, session(evening), "stop-check", hook) == ""
+    update(evening, session(evening), status="idle")
+
+
+def fired(now):
+    return "timer [report] fired at " + datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
+
+
+def waiting(evening):
+    return evening.keeper.waiting_news(str(evening.dir))
+
+
+def dead_pid():
+    process = subprocess.Popen([sys.executable, "-c", ""])
+    process.wait()
+    return process.pid
+
+
+def test_replay_of_2026_12_29(evening):
+    def clock(text):
+        return datetime.strptime(f"2026-12-29 {text}", "%Y-%m-%d %H:%M").timestamp()
+
+    (evening.dir / "timers.md").write_text("- [report] once 2026-12-29 19:52 ease: send the report\n")
+    (evening.dir / "watcher.pid").write_text(f"{dead_pid()}\n")
+    evening.list(evening.worker(status="busy"))
+    evening.keeper.watcher.poll_once(str(evening.dir), set(), clock("19:01"))
+    evening.pilot["status"] = "idle"
+    evening.list(evening.worker())
+    for session_id in (WORKER, PILOT):
+        evening.cut(session_id, resets_at=int(clock("19:50")))
+
+    commands, landed, taken = [], [], []
+    for minute in range(90):
+        now = clock("19:02") + 60 * minute
+        time_of_run = datetime.fromtimestamp(now).strftime("%H:%M")
+        assert evening.run(now) == 0
+        landed += [(time_of_run, line) for line in evening.inbox()]
+        for command in evening.commands():
+            commands.append((time_of_run, command[0] if command[0] == "-p" else command))
+            if command[0] == "-p":
+                taken += take(evening, f"wake-{minute}")
+                end_turn(evening, f"wake-{minute}", now + 20)
+    assert commands == [("19:50", STOP), ("19:50", WAIT), ("19:50", resume(evening)), ("19:52", "-p")]
+    line = "timer [report] fired at 2026-12-29 19:52"
+    assert (landed, taken) == ([("19:52", line)], [line])
+    assert not (evening.dir / "inbox.taken").exists()
+
+
+def test_a_timer_due_after_the_window_was_closed_reaches_one_new_pilot(evening):
+    evening.rest()
+    assert at(evening, -3, -2) == []
+    close(evening)
+    assert at(evening, -1) == []
+    assert at(evening, 0) == [START]
+    assert (session(evening), running(evening)) == (FIRST, [FIRST])
+    assert take(evening, "first") == [fired(RESET)]
+    end_turn(evening, "first", RESET + 20)
+    assert at(evening, *range(1, 20)) == []
+    assert waiting(evening) == []
+
+
+def test_news_of_a_turn_cut_right_after_take_is_taken_again_and_cleared(evening):
+    evening.rest()
+    command, = at(evening, 0, 1)
+    assert command[0] == "-p"
+    line = fired(RESET + 60)
+    assert take(evening, "cut") == [line]
+    evening.cut(PILOT, resets_at=RESET + 1200)  # no Stop hook runs
+    assert (evening.inbox(), waiting(evening)) == ([], [line])
+    assert at(evening, *range(2, 20)) == []
+    command, = at(evening, 20)
+    assert command[0] == "-p"
+    assert take(evening, "again") == [line]
+    end_turn(evening, "again", RESET + 1220)
+    assert waiting(evening) == []
+    assert at(evening, *range(21, 40)) == []
+
+
+def test_after_a_mac_restart_the_work_goes_on(evening, start):
+    evening.rest()
+    (evening.dir / "orders.md").write_text(ORDERS + "- [search] ease: build the search\n")
+    boot = RESET + 600
+    # Before the restart the login worker works, and a limit has cut the search worker until 10 minutes after the
+    # boot. The timer comes due while the Mac is off.
+    (evening.config / "projects" / "x" / f"{WORKER}.jsonl").unlink()
+    evening.cut(OTHER, resets_at=boot + 600)
+    search = evening.worker(OTHER, name="pilot-search")
+    evening.list(evening.worker(status="busy"), search)
+    evening.keeper.watcher.poll_once(str(evening.dir), set(), RESET - 600)
+    assert evening.inbox() == []
+
+    # As listed on 2026-12-30 after a forced restart: workers `failed` with no status or pid, and no pilot.
+    sessions = [evening.worker(state="failed"), {**search, "state": "failed"}]
+    for listed in sessions:
+        del listed["status"], listed["pid"]
+    (evening.config / "agents.json").write_text(json.dumps(sessions))
+    other = start("-c", "import time; time.sleep(60)")
+    (evening.dir / "watcher.pid").write_text(f"{other.pid}\n")
+
+    assert at(evening, 10) == []
+    assert at(evening, 11) == [START]
+    news = [f"session pilot-login ({WORKER}) is failed", fired(boot + 60)]
+    assert take(evening, "first") == news
+    end_turn(evening, "first", boot + 80)
+    assert at(evening, *range(12, 20)) == []
+    assert at(evening, 20) == [resume(evening, OTHER)]
+    assert at(evening, *range(21, 40)) == []
+    assert waiting(evening) == []
+    assert running(evening) == [OTHER, FIRST]
