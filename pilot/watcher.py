@@ -36,6 +36,21 @@ so a restarted watcher still finds what happened while none ran. With no saved s
 one, the poll only takes a baseline. The sessions orders.md names count as driven even when `claude agents`
 cannot list them.
 
+A worker is limited when an account-wide usage limit cut it, so the keeper can resume it at the reset. It is
+the latest session (highest startedAt) of an uncommented `- [<slug>] ` order line in orders.md, by the name and
+id rule of a moving item below. It is a managed background session that is not busy, and the last assistant
+line of its transcript is a `five_hour` or `seven_day` cut with a readable resetsAt, whatever background task
+is pending. Its state is `limited`, which is not ended, not stuck and not news. Any other cut, such as the
+Fable-only `seven_day_overage_included`, changes nothing. A busy session with such a cut was resumed and is
+working, even when its listed state is still an ended one.
+
+The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
+  {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>]}.
+A cut session with 3 failures for the resetsAt of its cut is no longer limited but ended, with its listed
+state or, when that is not an ended one, idle. That is news once, as `session <name> (<id>) is <state>: its
+resume after the limit failed 3 times`. A session whose id starts with one of `copies` is a copy a failed
+resume left behind, and is never managed.
+
 A managed session is stuck when it is idle on a pending wait, as above, and its transcript has not changed
 for 15 minutes or more. That is news once, as `session <name> (<id>) is stuck: idle on a pending wait for
 15 minutes`. The snapshot keeps `stuck`, the ids already reported; an id leaves it when the transcript
@@ -74,8 +89,8 @@ up to the next heading. An open item is paused when a line under it starts with 
 uncommented `- [<slug>] ` order line; a paused item is never lost. Any other open item is in one of three
 states:
   - moving: an uncommented `- [<slug>] ` order line under it has a managed session that has not ended,
-    named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on that line or the
-    indented lines under it;
+    a limited one included, named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on
+    that line or the indented lines under it;
   - waiting on Juan: <dir>/outbox.json has an open question (a decision whose state is open, or one of
     the old states new, sent and later) whose `item` is the item's name;
   - waiting on a time: a `# waits until <YYYY-MM-DD HH:MM>: ` line under it names a time still to come.
@@ -126,6 +141,8 @@ PAUSE_LIMIT = 300
 STUCK_AFTER = 15 * 60
 UNPUSHED_AFTER = timedelta(minutes=10)
 NEWS_BEFORE = timedelta(minutes=10)
+ACCOUNT_LIMITS = ("five_hour", "seven_day")
+RESUME_TRIES = 3
 ENDED = {"done", "stopped", "blocked", "failed", "waiting", "idle"}
 SESSION = re.compile(r"\(session ([0-9a-f-]{36})\)")
 TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
@@ -215,6 +232,99 @@ def pending(config_dir, session_id):
     return bool(started - ended)
 
 
+def cut(config_dir, session_id):
+    """The (rateLimitType, resetsAt) of the usage limit that cut the session, or None when none did.
+
+    The session is cut when the last assistant line of its transcript, subagents' lines aside, is a limit error.
+    resetsAt is None when it is not a positive number."""
+    try:
+        path = max(transcripts(config_dir, session_id), key=os.path.getmtime)
+        with open(path) as file:
+            lines = file.readlines()
+    except (OSError, ValueError):
+        return None
+    for text in reversed(lines):
+        try:
+            line = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(line, dict) or line.get("type") != "assistant" or line.get("isSidechain"):
+            continue
+        limits = line.get("quotaLimits")
+        if line.get("isApiErrorMessage") is not True or line.get("error") != "rate_limit":
+            return None
+        if not limits or not isinstance(limits, dict):
+            return None
+        resets_at = limits.get("resetsAt")
+        readable = type(resets_at) in (int, float) and resets_at > 0
+        return limits.get("rateLimitType"), resets_at if readable else None
+    return None
+
+
+def account_reset(config_dir, session_id):
+    """The resetsAt of the account-wide limit that cut the session, or None."""
+    kind, resets_at = cut(config_dir, session_id) or (None, None)
+    return resets_at if kind in ACCOUNT_LIMITS else None
+
+
+def load_keeper(folder):
+    """The keeper's record in keeper.json, empty when the file is missing or unreadable."""
+    return {"resumes": {}, "copies": [], **(load_saved(os.path.join(folder, "keeper.json")) or {})}
+
+
+def gave_up(keeper, session_id, resets_at):
+    """True when the keeper failed to resume the session 3 times after this same resetsAt."""
+    resume = keeper["resumes"].get(session_id, {})
+    return resume.get("resets_at") == resets_at and resume.get("failures", 0) >= RESUME_TRIES
+
+
+def is_copy(keeper, session_id):
+    """True for a copy of a worker that a failed resume started."""
+    return session_id.startswith(tuple(keeper["copies"]))
+
+
+def order_lines(lines):
+    """Each uncommented `- [<slug>] ` line in `lines` as (slug, session ids on it and its indented lines)."""
+    slug, ids = None, set()
+    for line in lines:
+        if not line[:1].isspace():
+            if slug:
+                yield slug, ids
+            order = ORDER.match(line)
+            slug, ids = order[1] if order else None, set()
+        ids.update(SESSION.findall(line))
+    if slug:
+        yield slug, ids
+
+
+def works_on(slug, ids, session_id, name):
+    """True when a session belongs to the order line `slug` that names the session ids `ids`."""
+    return session_id in ids or bool(re.fullmatch(rf"pilot-{re.escape(slug)}(-\d+)?", name or ""))
+
+
+def limited_workers(text, listed, keeper):
+    """The workers an account-wide limit cut and the keeper may resume, each with its config_dir and resetsAt.
+
+    `text` is orders.md, `listed` the (config_dir, session) pairs of every workspace and `keeper` its record."""
+    taken = set(TAKEN.findall(text))
+    found = {}
+    for slug, ids in order_lines(text.splitlines()):
+        workers = [
+            (config_dir, s) for config_dir, s in listed
+            if works_on(slug, ids, s["sessionId"], s.get("name")) and not is_copy(keeper, s["sessionId"])
+        ]
+        if not workers:
+            continue
+        config_dir, s = max(workers, key=lambda worker: worker[1].get("startedAt") or 0)
+        session_id = s["sessionId"]
+        if session_id in taken or s.get("kind") != "background" or s.get("status") == "busy":
+            continue
+        resets_at = account_reset(config_dir, session_id)
+        if resets_at and not gave_up(keeper, session_id, resets_at):
+            found[session_id] = {**s, "config_dir": config_dir, "resetsAt": resets_at}
+    return list(found.values())
+
+
 def entries(workspaces, managed):
     """Every tracked `<file>:<line>` in the decisions files whose first line names a managed session."""
     found = []
@@ -244,23 +354,37 @@ def poll(folder, saved, accept):
     text = read(os.path.join(folder, "orders.md"))
     orders = order_ids(text)
     taken = set(TAKEN.findall(text))
+    keeper = load_keeper(folder)
 
     def is_managed(session_id, name):
-        return session_id not in taken and ((name or "").startswith("pilot-") or session_id in orders)
+        if session_id in taken or is_copy(keeper, session_id):
+            return False
+        return (name or "").startswith("pilot-") or session_id in orders
 
     known = (saved or {}).get("sessions", {})
-    now, stuck = {}, set()
-    for workspace in workspaces:
-        config_dir = os.path.expanduser(workspace["config_dir"])
-        for s in listed_sessions(config_dir):
-            if is_managed(s["sessionId"], s.get("name")):
-                status = s.get("status")
-                state = s.get("state") or status
-                if status == "idle" and state not in ENDED:
-                    state = "working" if pending(config_dir, s["sessionId"]) else "idle"
-                    if state == "working" and unchanged(config_dir, s["sessionId"]) >= STUCK_AFTER:
-                        stuck.add(s["sessionId"])
-                now[s["sessionId"]] = {"name": s.get("name") or "", "state": state}
+    config_dirs = [os.path.expanduser(workspace["config_dir"]) for workspace in workspaces]
+    listed = [(config_dir, s) for config_dir in config_dirs for s in listed_sessions(config_dir)]
+    limited = {s["sessionId"] for s in limited_workers(text, listed, keeper)}
+    now, stuck, failed = {}, set(), set()
+    for config_dir, s in listed:
+        session_id = s["sessionId"]
+        if not is_managed(session_id, s.get("name")):
+            continue
+        status = s.get("status")
+        state = s.get("state") or status
+        if session_id in limited:
+            state = "limited"
+        elif status == "busy":
+            if state in ENDED and account_reset(config_dir, session_id):
+                state = "working"
+        elif session_id in keeper["resumes"] and gave_up(keeper, session_id, account_reset(config_dir, session_id)):
+            failed.add(session_id)
+            state = state if state in ENDED else "idle"
+        elif status == "idle" and state not in ENDED:
+            state = "working" if pending(config_dir, session_id) else "idle"
+            if state == "working" and unchanged(config_dir, session_id) >= STUCK_AFTER:
+                stuck.add(session_id)
+        now[session_id] = {"name": s.get("name") or "", "state": state}
     sessions = {i: s for i, s in {**known, **now}.items() if is_managed(i, s["name"])}
     lines = entries(workspaces, set(sessions) | orders)
     snapshot = {"sessions": sessions, "entries": lines, "stuck": []}
@@ -273,7 +397,8 @@ def poll(folder, saved, accept):
     for session_id, s in now.items():
         was = known.get(session_id, {}).get("state")
         if s["state"] in ENDED and was not in ENDED and session_id not in accept:
-            news.append(f"session {s['name']} ({session_id}) is {s['state']}")
+            why = f": its resume after the limit failed {RESUME_TRIES} times" if session_id in failed else ""
+            news.append(f"session {s['name']} ({session_id}) is {s['state']}{why}")
     news += [
         f"session {now[i]['name']} ({i}) is stuck: idle on a pending wait for 15 minutes"
         for i in sorted(stuck - reported)
@@ -371,21 +496,11 @@ def day(text):
 
 def moving(lines, sessions):
     """True when an uncommented order line in `lines` has a managed session that has not ended."""
-    orders, slug = [], None
-    for line in lines:
-        if not line[:1].isspace():
-            order = ORDER.match(line)
-            slug = order[1] if order else None
-            if slug:
-                orders.append((slug, set()))
-        if slug:
-            orders[-1][1].update(SESSION.findall(line))
-    for slug, ids in orders:
-        names = re.compile(rf"pilot-{re.escape(slug)}(-\d+)?")
-        for session_id, s in sessions.items():
-            if (session_id in ids or names.fullmatch(s["name"])) and s["state"] not in ENDED:
-                return True
-    return False
+    return any(
+        works_on(slug, ids, session_id, s["name"]) and s["state"] not in ENDED
+        for slug, ids in order_lines(lines)
+        for session_id, s in sessions.items()
+    )
 
 
 def waiting(lines, now):

@@ -893,3 +893,184 @@ def test_a_failed_session_read_is_not_an_empty_list(setup):
     for text in ("not json", "null", "{}"):
         (setup.config / "agents.json").write_text(text)
         assert (watcher.read_sessions(config), watcher.listed_sessions(config)) == (None, [])
+
+
+RESET = 1798570800
+LOGIN = "# Orders\n## 1. Login page\n- [login] ws: build the login page\n"
+
+
+def cut_line(kind="five_hour", resets_at=RESET, **more):
+    """A transcript line shaped like the one Claude Code writes when a usage limit cuts a session."""
+    return json.dumps({
+        "isSidechain": False,
+        "type": "assistant",
+        "message": {
+            "model": "<synthetic>", "role": "assistant",
+            "content": [{"type": "text", "text": "You've hit your 5-hour limit"}],
+        },
+        "apiError": "usage_limit_reached",
+        "error": "rate_limit",
+        "isApiErrorMessage": True,
+        "quotaLimits": {"status": "rejected", "resetsAt": resets_at, "rateLimitType": kind},
+        **more,
+    })
+
+
+def answer(**more):
+    return json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-6"}, **more})
+
+
+def worker(session_id=WORKER, name="pilot-login", state="blocked", **more):
+    return {"id": session_id[:8], "sessionId": session_id, "name": name, "state": state,
+            "kind": "background", "startedAt": 1000, **more}
+
+
+def listing(setup, *sessions):
+    (setup.config / "agents.json").write_text(json.dumps(sessions))
+
+
+def record(setup, failures, resets_at=RESET, copies=()):
+    resumes = {WORKER: {"resets_at": resets_at, "failures": failures, "woke_at": None}}
+    (setup.dir / "keeper.json").write_text(json.dumps({"resumes": resumes, "copies": list(copies)}))
+
+
+def polled(setup, times=1):
+    """Poll `times` times. Returns the inbox lines and each session's state after the last poll."""
+    watcher = load_watcher()
+    for _ in range(times):
+        watcher.poll_once(str(setup.dir), set())
+    state = json.loads((setup.dir / "watcher-state.json").read_text())
+    lines = inbox(setup) if (setup.dir / "inbox.txt").exists() else []
+    return lines, {i: s["state"] for i, s in state["sessions"].items()}
+
+
+@pytest.fixture
+def working(setup):
+    """The login order with its worker seen working by a first poll."""
+    setup.orders(LOGIN)
+    listing(setup, worker(state="working", status="busy"))
+    assert polled(setup) == ([], {WORKER: "working"})
+    return setup
+
+
+def test_cut_reads_the_last_assistant_line(setup):
+    cut = load_watcher().cut
+    config = str(setup.config)
+    assert cut(config, WORKER) is None
+    user = json.dumps({"type": "user", "message": {}})
+    for lines, expected in [
+        ([answer(), cut_line(), user, "null", '{"type": "cost-state"}', '{"type": "assis'], ("five_hour", RESET)),
+        ([cut_line("seven_day"), answer(isSidechain=True)], ("seven_day", RESET)),
+        ([cut_line(), answer()], None),
+        ([answer(), cut_line(isSidechain=True)], None),
+        ([cut_line(error="overloaded")], None),
+        ([cut_line(isApiErrorMessage=False)], None),
+        ([cut_line(quotaLimits=None)], None),
+        ([cut_line(resets_at=None)], ("five_hour", None)),
+        ([cut_line(resets_at=0)], ("five_hour", None)),
+        ([cut_line(resets_at=True)], ("five_hour", None)),
+        ([cut_line(resets_at="1798570800")], ("five_hour", None)),
+        ([user], None),
+    ]:
+        setup.transcript(WORKER, *lines)
+        assert cut(config, WORKER) == expected, lines
+
+
+@pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
+@pytest.mark.parametrize("listed", [{}, {"state": "working", "status": "idle"}, {"state": "stopped"}])
+def test_a_worker_cut_by_an_account_limit_is_limited_and_not_news(working, kind, listed):
+    path = working.transcript(WORKER, '{"content": "Command running in background with ID: b1"}', cut_line(kind))
+    old = time.time() - 3600
+    os.utime(path, (old, old))
+    listing(working, worker(**listed))
+    assert polled(working, times=4) == ([], {WORKER: "limited"})
+    state = json.loads((working.dir / "watcher-state.json").read_text())
+    assert (state["lost"], state["stuck"]) == ({}, [])
+
+
+@pytest.mark.parametrize("kind, resets_at", [
+    ("seven_day_overage_included", RESET), ("something_new", RESET), (None, RESET), ("five_hour", None),
+])
+def test_a_worker_cut_any_other_way_is_ended_and_news(working, kind, resets_at):
+    working.transcript(WORKER, cut_line(kind, resets_at))
+    listing(working, worker())
+    assert polled(working, times=3) == ([
+        f"session pilot-login ({WORKER}) is blocked",
+        "item 1. Login page is not moving, not waiting on Juan and not waiting on a time",
+    ], {WORKER: "blocked"})
+
+
+def test_an_interactive_session_is_never_limited(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker(kind="interactive", state=None, status="idle"))
+    assert polled(working) == ([f"session pilot-login ({WORKER}) is idle"], {WORKER: "idle"})
+
+
+def test_the_worker_of_a_commented_out_order_is_never_limited(working):
+    working.orders("# Orders\n## 1. Login page (closed)\n# done 2026-12-29: - [login] ws: build it\n")
+    working.transcript(WORKER, cut_line())
+    listing(working, worker())
+    assert polled(working) == ([f"session pilot-login ({WORKER}) is blocked"], {WORKER: "blocked"})
+
+
+def test_only_the_latest_session_of_an_order_is_limited(working):
+    working.transcript(WORKER, cut_line())
+    working.transcript(HANDED, cut_line())
+    listing(working, worker(HANDED, "pilot-login-2", startedAt=2000), worker())
+    assert polled(working) == ([f"session pilot-login ({WORKER}) is blocked"], {WORKER: "blocked", HANDED: "limited"})
+
+
+def test_a_worker_its_order_names_by_id_is_limited(setup):
+    setup.orders(f"- [fix] ws: fix it\n  - [ ] step (session {HANDED})\n")
+    setup.transcript(HANDED, cut_line())
+    watcher = load_watcher()
+    session = worker(HANDED, "Fixing")
+    text = (setup.dir / "orders.md").read_text()
+    listed = [(str(setup.config), session)]
+    assert watcher.limited_workers(text, listed, watcher.load_keeper(str(setup.dir))) == [
+        {**session, "config_dir": str(setup.config), "resetsAt": RESET}
+    ]
+
+
+def test_a_busy_worker_with_a_stale_ended_state_is_working(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker(status="busy"))
+    assert polled(working) == ([], {WORKER: "working"})
+
+
+@pytest.mark.parametrize("listed, state", [
+    ({}, "blocked"), ({"state": "working", "status": "idle"}, "idle"), ({"state": "working"}, "idle"),
+])
+def test_three_failed_resumes_end_the_worker_with_one_line(working, listed, state):
+    working.transcript(WORKER, '{"content": "Command running in background with ID: b1"}', cut_line())
+    listing(working, worker(**listed))
+    record(working, 2)
+    assert polled(working, times=2) == ([], {WORKER: "limited"})
+    record(working, 3)
+    line = f"session pilot-login ({WORKER}) is {state}: its resume after the limit failed 3 times"
+    assert polled(working) == ([line], {WORKER: state})
+    assert polled(working, times=3) == (
+        [line, "item 1. Login page is not moving, not waiting on Juan and not waiting on a time"], {WORKER: state},
+    )
+
+
+def test_failures_for_an_earlier_reset_do_not_count(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker())
+    record(working, 3, RESET - 18000)
+    assert polled(working) == ([], {WORKER: "limited"})
+
+
+def test_a_copy_left_by_a_failed_resume_is_not_managed(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker(), worker(OLD, startedAt=2000))
+    record(working, 1, copies=[OLD[:8]])
+    assert polled(working) == ([], {WORKER: "limited"})
+
+
+def test_an_unreadable_keeper_record_counts_as_empty(working):
+    working.transcript(WORKER, cut_line())
+    listing(working, worker())
+    for text in ("{not json", "[]"):
+        (working.dir / "keeper.json").write_text(text)
+        assert polled(working) == ([], {WORKER: "limited"})
