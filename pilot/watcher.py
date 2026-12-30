@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """The pilot's watcher: polls the managed sessions and the driven decisions files, and exits on news.
 
-Run as `watcher.py --dir <pilot folder> [--interval 60]`. It writes its pid to
-<dir>/watcher.pid, polls at once and then every interval, and exits silently once <dir>/pilot.session no
-longer holds $CLAUDE_CODE_SESSION_ID. Standard library only.
+Run as `watcher.py --dir <pilot folder> [--interval 60]`. It writes its pid to <dir>/watcher.pid, polls at
+once and then every interval, and exits silently once <dir>/pilot.session does not hold
+$CLAUDE_CODE_SESSION_ID. That is checked before the pid is written too, so a watcher of an old window never
+replaces the new pilot's pid. Standard library only.
+
+One poll is poll_once, which any process may call. It holds a lock on <dir>/watcher.lock from loading the
+snapshot to saving it, so polls run one at a time and each piece of news is found by only one of them.
 
 Managed sessions are the `pilot-*` sessions and the sessions that uncommented `- ... (session <id>)`
 lines in <dir>/orders.md name, read with `claude agents --json --all` for each config_dir in
@@ -27,9 +31,38 @@ background as task <id>`), a background subagent (`Async agent launched successf
 `agentId: <id>`) and a watch (`Monitor started (task <id>`). A foreground subagent's agentId does not
 count, since it never gets a task-notification. A missing or unreadable transcript means nothing is pending.
 
-The snapshot is saved to <dir>/watcher-state.json after every poll, so a restarted watcher still finds
-what happened while none ran. With no saved snapshot, or an unreadable one, the first poll only takes a
-baseline. The sessions orders.md names count as driven even when `claude agents` cannot list them.
+The snapshot is loaded from <dir>/watcher-state.json at the start of every poll and saved there at its end,
+so a restarted watcher still finds what happened while none ran. With no saved snapshot, or an unreadable
+one, the poll only takes a baseline. The sessions orders.md names count as driven even when `claude agents`
+cannot list them.
+
+A worker is limited when an account-wide usage limit cut it, so the keeper can resume it at the reset. It is
+the latest session (highest startedAt) of an uncommented `- [<slug>] ` order line in orders.md, by the name and
+id rule of a moving item below. It is a managed background session that is not in a turn, and the last
+assistant line of its transcript is a `five_hour` or `seven_day` cut with a readable resetsAt, whatever
+background task is pending. Its state is `limited`, which is not ended, not stuck and not news. Any other
+cut, such as the Fable-only `seven_day_overage_included`, makes no worker limited. A session in a turn after
+an account-wide cut was resumed and is working, even when its listed state is still an ended one.
+
+A session is in a turn when it is listed busy, unless the last user or assistant line of its transcript is an
+API error, which a limit is too. `claude agents` also lists a session as busy while only a background task it
+started still runs, and a resume, a wake or a message writes its user line after the error at once. A managed
+session that is listed busy, was cut by any limit and is not in a turn counts as idle in every rule here.
+
+The keeper's record, <dir>/keeper.json, where a missing or unreadable file counts as empty, holds
+  {"resumes": {<sessionId>: {"resets_at", "failures", "woke_at"}}, "copies": [<8-character ids>],
+   "not_busy": <keeper runs in a row>, "no_watcher": <keeper runs in a row>,
+   "wake": null or {"session", "lines", "tried_at", "sent", "completed", "fresh", "quiet"},
+   "pilot": null or {"id", "at"}}.
+`wake` is about the news that waits for the pilot `session`: its lines, the time of the last try to wake or
+start a pilot, whether that try worked, and how many completed ones left those lines waiting. `fresh` and
+`quiet` are false until completed wakes that did not help led to a fresh pilot, which starts the count again,
+and until the keeper gave up on those lines. `pilot` is the last pilot the keeper started: its 8-character id,
+null while it is not known, and the time of that start.
+A cut session with 3 failures for the resetsAt of its cut is no longer limited but ended, with its listed
+state or, when that is not an ended one, idle. That is news once, as `session <name> (<id>) is <state>: its
+resume after the limit failed 3 times`. A session whose id starts with one of `copies` is a copy a failed
+resume left behind, and is never managed.
 
 A managed session is stuck when it is idle on a pending wait, as above, and its transcript has not changed
 for 15 minutes or more. That is news once, as `session <name> (<id>) is stuck: idle on a pending wait for
@@ -69,8 +102,8 @@ up to the next heading. An open item is paused when a line under it starts with 
 uncommented `- [<slug>] ` order line; a paused item is never lost. Any other open item is in one of three
 states:
   - moving: an uncommented `- [<slug>] ` order line under it has a managed session that has not ended,
-    named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on that line or the
-    indented lines under it;
+    a limited one included, named `pilot-<slug>` or `pilot-<slug>-<n>`, or named by a `(session <id>)` on
+    that line or the indented lines under it;
   - waiting on Juan: <dir>/outbox.json has an open question (a decision whose state is open, or one of
     the old states new, sent and later) whose `item` is the item's name;
   - waiting on a time: a `# waits until <YYYY-MM-DD HH:MM>: ` line under it names a time still to come.
@@ -101,6 +134,8 @@ and no finished one. Finished lines are checked on every poll; with no saved sna
 `finished`, the poll settles every line already finished. An unreadable outbox.json leaves `finished` as it is.
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -119,6 +154,8 @@ PAUSE_LIMIT = 300
 STUCK_AFTER = 15 * 60
 UNPUSHED_AFTER = timedelta(minutes=10)
 NEWS_BEFORE = timedelta(minutes=10)
+ACCOUNT_LIMITS = ("five_hour", "seven_day")
+RESUME_TRIES = 3
 ENDED = {"done", "stopped", "blocked", "failed", "waiting", "idle"}
 SESSION = re.compile(r"\(session ([0-9a-f-]{36})\)")
 TAKEN = re.compile(r"^# taken over by Juan .*\(session ([0-9a-f-]{36})\)", re.M)
@@ -153,24 +190,32 @@ def read(path, default=""):
         return default
 
 
-def save(folder, state):
+def save(folder, state, name="watcher-state.json"):
+    """Write `state` to <folder>/<name> through a temporary file, so a reader never sees half of it."""
     with tempfile.NamedTemporaryFile("w", dir=folder, suffix=".tmp", delete=False) as file:
         json.dump(state, file, indent=2)
-    os.replace(file.name, os.path.join(folder, "watcher-state.json"))
+    os.replace(file.name, os.path.join(folder, name))
 
 
-def listed_sessions(config_dir):
-    """The sessions `claude agents --json --all` lists for one config folder, or [] when the read fails."""
+def read_sessions(config_dir):
+    """The sessions `claude agents --json --all` lists for one config folder, or None when the read fails."""
     try:
         result = subprocess.run(
             ["claude", "agents", "--json", "--all"],
             env={**os.environ, "CLAUDE_CONFIG_DIR": config_dir},
             capture_output=True, text=True, timeout=60,
         )
-        sessions = json.loads(result.stdout) if result.returncode == 0 else []
-        return [s for s in sessions if isinstance(s, dict) and s.get("sessionId")]
+        sessions = json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return []
+        return None
+    if not isinstance(sessions, list):
+        return None
+    return [s for s in sessions if isinstance(s, dict) and s.get("sessionId")]
+
+
+def listed_sessions(config_dir):
+    """The sessions of read_sessions, or [] when the read fails."""
+    return read_sessions(config_dir) or []
 
 
 def transcripts(config_dir, session_id):
@@ -199,6 +244,117 @@ def pending(config_dir, session_id):
     except (OSError, ValueError):
         return False
     return bool(started - ended)
+
+
+def last_line(config_dir, session_id, *types):
+    """The last line of one of `types` in the session's transcript, subagents' lines aside, or None."""
+    try:
+        path = max(transcripts(config_dir, session_id), key=os.path.getmtime)
+        with open(path) as file:
+            lines = file.readlines()
+    except (OSError, ValueError):
+        return None
+    for text in reversed(lines):
+        try:
+            line = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(line, dict) and line.get("type") in types and not line.get("isSidechain"):
+            return line
+    return None
+
+
+def in_turn(config_dir, session):
+    """True when the listed session is busy with a turn, and not only with a background task after a cut one."""
+    if session.get("status") != "busy":
+        return False
+    line = last_line(config_dir, session["sessionId"], "user", "assistant") or {}
+    return line.get("isApiErrorMessage") is not True
+
+
+def cut(config_dir, session_id):
+    """The (rateLimitType, resetsAt) of the usage limit that cut the session, or None when none did.
+
+    The session is cut when the last assistant line of its transcript is a limit error. resetsAt is None when
+    it is not a positive number."""
+    line = last_line(config_dir, session_id, "assistant") or {}
+    limits = line.get("quotaLimits")
+    if line.get("isApiErrorMessage") is not True or line.get("error") != "rate_limit":
+        return None
+    if not limits or not isinstance(limits, dict):
+        return None
+    resets_at = limits.get("resetsAt")
+    readable = type(resets_at) in (int, float) and resets_at > 0
+    return limits.get("rateLimitType"), resets_at if readable else None
+
+
+def account_reset(config_dir, session_id):
+    """The resetsAt of the account-wide limit that cut the session, or None."""
+    kind, resets_at = cut(config_dir, session_id) or (None, None)
+    return resets_at if kind in ACCOUNT_LIMITS else None
+
+
+def load_keeper(folder):
+    """The keeper's record in keeper.json, empty when the file is missing or unreadable."""
+    empty = {"resumes": {}, "copies": [], "not_busy": 0, "no_watcher": 0, "wake": None, "pilot": None}
+    return {**empty, **(load_saved(os.path.join(folder, "keeper.json")) or {})}
+
+
+def gave_up(keeper, session_id, resets_at):
+    """True when the keeper failed to resume the session 3 times after this same resetsAt."""
+    resume = keeper["resumes"].get(session_id, {})
+    return resume.get("resets_at") == resets_at and resume.get("failures", 0) >= RESUME_TRIES
+
+
+def is_copy(keeper, session_id):
+    """True for a copy of a worker that a failed resume started."""
+    return session_id.startswith(tuple(keeper["copies"]))
+
+
+def order_lines(lines):
+    """Each uncommented `- [<slug>] ` line in `lines` as (slug, session ids on it and its indented lines)."""
+    slug, ids = None, set()
+    for line in lines:
+        if not line[:1].isspace():
+            if slug:
+                yield slug, ids
+            order = ORDER.match(line)
+            slug, ids = order[1] if order else None, set()
+        ids.update(SESSION.findall(line))
+    if slug:
+        yield slug, ids
+
+
+def works_on(slug, ids, session_id, name):
+    """True when a session belongs to the order line `slug` that names the session ids `ids`."""
+    return session_id in ids or bool(re.fullmatch(rf"pilot-{re.escape(slug)}(-\d+)?", name or ""))
+
+
+def limited_workers(text, listed, keeper):
+    """The workers an account-wide limit cut and the keeper may resume, each with its config_dir and resetsAt.
+
+    `text` is orders.md, `listed` the (config_dir, session) pairs of every workspace and `keeper` its record."""
+    taken = set(TAKEN.findall(text))
+    orders = list(order_lines(text.splitlines()))
+    # `pilot-login-2` is the second worker of `login`, unless there is an order `login-2`.
+    first_workers = {f"pilot-{slug}": slug for slug, _ in orders}
+    found = {}
+    for slug, ids in orders:
+        workers = [
+            (config_dir, s) for config_dir, s in listed
+            if works_on(slug, ids, s["sessionId"], s.get("name")) and not is_copy(keeper, s["sessionId"])
+            and (s["sessionId"] in ids or first_workers.get(s.get("name"), slug) == slug)
+        ]
+        if not workers:
+            continue
+        config_dir, s = max(workers, key=lambda worker: worker[1].get("startedAt") or 0)
+        session_id = s["sessionId"]
+        if session_id in taken or s.get("kind") != "background" or in_turn(config_dir, s):
+            continue
+        resets_at = account_reset(config_dir, session_id)
+        if resets_at and not gave_up(keeper, session_id, resets_at):
+            found[session_id] = {**s, "config_dir": config_dir, "resetsAt": resets_at}
+    return list(found.values())
 
 
 def entries(workspaces, managed):
@@ -230,23 +386,39 @@ def poll(folder, saved, accept):
     text = read(os.path.join(folder, "orders.md"))
     orders = order_ids(text)
     taken = set(TAKEN.findall(text))
+    keeper = load_keeper(folder)
 
     def is_managed(session_id, name):
-        return session_id not in taken and ((name or "").startswith("pilot-") or session_id in orders)
+        if session_id in taken or is_copy(keeper, session_id):
+            return False
+        return (name or "").startswith("pilot-") or session_id in orders
 
     known = (saved or {}).get("sessions", {})
-    now, stuck = {}, set()
-    for workspace in workspaces:
-        config_dir = os.path.expanduser(workspace["config_dir"])
-        for s in listed_sessions(config_dir):
-            if is_managed(s["sessionId"], s.get("name")):
-                status = s.get("status")
-                state = s.get("state") or status
-                if status == "idle" and state not in ENDED:
-                    state = "working" if pending(config_dir, s["sessionId"]) else "idle"
-                    if state == "working" and unchanged(config_dir, s["sessionId"]) >= STUCK_AFTER:
-                        stuck.add(s["sessionId"])
-                now[s["sessionId"]] = {"name": s.get("name") or "", "state": state}
+    config_dirs = [os.path.expanduser(workspace["config_dir"]) for workspace in workspaces]
+    listed = [(config_dir, s) for config_dir in config_dirs for s in listed_sessions(config_dir)]
+    limited = {s["sessionId"] for s in limited_workers(text, listed, keeper)}
+    now, stuck, failed = {}, set(), set()
+    for config_dir, s in listed:
+        session_id = s["sessionId"]
+        if not is_managed(session_id, s.get("name")):
+            continue
+        status = s.get("status")
+        if status == "busy" and cut(config_dir, session_id) and not in_turn(config_dir, s):
+            status = "idle"
+        state = s.get("state") or status
+        if session_id in limited:
+            state = "limited"
+        elif status == "busy":
+            if state in ENDED and account_reset(config_dir, session_id):
+                state = "working"
+        elif session_id in keeper["resumes"] and gave_up(keeper, session_id, account_reset(config_dir, session_id)):
+            failed.add(session_id)
+            state = state if state in ENDED else "idle"
+        elif status == "idle" and state not in ENDED:
+            state = "working" if pending(config_dir, session_id) else "idle"
+            if state == "working" and unchanged(config_dir, session_id) >= STUCK_AFTER:
+                stuck.add(session_id)
+        now[session_id] = {"name": s.get("name") or "", "state": state}
     sessions = {i: s for i, s in {**known, **now}.items() if is_managed(i, s["name"])}
     lines = entries(workspaces, set(sessions) | orders)
     snapshot = {"sessions": sessions, "entries": lines, "stuck": []}
@@ -259,7 +431,8 @@ def poll(folder, saved, accept):
     for session_id, s in now.items():
         was = known.get(session_id, {}).get("state")
         if s["state"] in ENDED and was not in ENDED and session_id not in accept:
-            news.append(f"session {s['name']} ({session_id}) is {s['state']}")
+            why = f": its resume after the limit failed {RESUME_TRIES} times" if session_id in failed else ""
+            news.append(f"session {s['name']} ({session_id}) is {s['state']}{why}")
     news += [
         f"session {now[i]['name']} ({i}) is stuck: idle on a pending wait for 15 minutes"
         for i in sorted(stuck - reported)
@@ -357,21 +530,11 @@ def day(text):
 
 def moving(lines, sessions):
     """True when an uncommented order line in `lines` has a managed session that has not ended."""
-    orders, slug = [], None
-    for line in lines:
-        if not line[:1].isspace():
-            order = ORDER.match(line)
-            slug = order[1] if order else None
-            if slug:
-                orders.append((slug, set()))
-        if slug:
-            orders[-1][1].update(SESSION.findall(line))
-    for slug, ids in orders:
-        names = re.compile(rf"pilot-{re.escape(slug)}(-\d+)?")
-        for session_id, s in sessions.items():
-            if (session_id in ids or names.fullmatch(s["name"])) and s["state"] not in ENDED:
-                return True
-    return False
+    return any(
+        works_on(slug, ids, session_id, s["name"]) and s["state"] not in ENDED
+        for slug, ids in order_lines(lines)
+        for session_id, s in sessions.items()
+    )
 
 
 def waiting(lines, now):
@@ -512,6 +675,48 @@ def paused(folder):
     return set(read(path).split())
 
 
+@contextlib.contextmanager
+def locked(folder):
+    """Hold <folder>/watcher.lock, waiting for whoever holds it."""
+    with open(os.path.join(folder, "watcher.lock"), "w") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+def poll_once(folder, accept, now=None):
+    """Poll once under the lock: append the news to inbox.txt, then save the snapshot.
+
+    `accept` holds the session ids whose state is taken as known, and `now` is epoch seconds, by default the
+    time the lock is taken. Returns the `accept` to carry into the next poll."""
+    with locked(folder):
+        now = time.time() if now is None else now
+        local_now = datetime.fromtimestamp(now)
+        utc_now = datetime.fromtimestamp(now, timezone.utc)
+        saved = load_saved(os.path.join(folder, "watcher-state.json"))
+        news, snapshot = poll(folder, saved, accept)
+        for more, state in (
+            timers(folder, saved, local_now),
+            items(folder, saved, snapshot["sessions"], local_now),
+            unpushed(folder, saved, utc_now),
+            finished(folder, saved, utc_now),
+        ):
+            news += more
+            snapshot.update(state)
+        held = paused(folder)
+        if held is not None:
+            news = [line for line in news if not any(f"({i})" in line for i in held)]
+        if news:
+            with open(os.path.join(folder, "inbox.txt"), "a") as file:
+                file.writelines(line + "\n" for line in news)
+        save(folder, snapshot)
+    return set() if held is None else accept | held
+
+
+def is_pilot(folder, session_id):
+    """True when pilot.session holds `session_id`."""
+    return bool(session_id) and read(os.path.join(folder, "pilot.session")).strip() == session_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True)
@@ -519,43 +724,19 @@ def main():
     options = parser.parse_args()
     folder = options.dir
     me = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if not is_pilot(folder, me):
+        return 0
     with open(os.path.join(folder, "watcher.pid"), "w") as file:
         file.write(f"{os.getpid()}\n")
 
-    state_path = os.path.join(folder, "watcher-state.json")
-    saved = load_saved(state_path)
     accept = set()
-    while True:
-        if not me or read(os.path.join(folder, "pilot.session")).strip() != me:
-            return 0
+    while is_pilot(folder, me):
         held = paused(folder)
         if held is not None:
             accept |= held
             time.sleep(min(options.interval, 1))
             continue
-        news, snapshot = poll(folder, saved, accept)
-        now = datetime.now()
-        timer_news, timer_state = timers(folder, saved, now)
-        item_news, item_state = items(folder, saved, snapshot["sessions"], now)
-        utc_now = datetime.now(timezone.utc)
-        unpushed_news, unpushed_state = unpushed(folder, saved, utc_now)
-        finished_news, finished_state = finished(folder, saved, utc_now)
-        news += timer_news + item_news + unpushed_news + finished_news
-        snapshot.update(timer_state)
-        snapshot.update(item_state)
-        snapshot.update(unpushed_state)
-        snapshot.update(finished_state)
-        held = paused(folder)
-        if held is not None:
-            accept |= held
-            news = [line for line in news if not any(f"({i})" in line for i in held)]
-        else:
-            accept = set()
-        if news:
-            with open(os.path.join(folder, "inbox.txt"), "a") as file:
-                file.writelines(line + "\n" for line in news)
-        saved = snapshot
-        save(folder, saved)
+        accept = poll_once(folder, accept)
         waiting = [line for line in read(os.path.join(folder, "inbox.txt")).splitlines() if line.strip()]
         if waiting:
             print(waiting[0])
@@ -564,6 +745,7 @@ def main():
         while time.time() < deadline:
             time.sleep(min(1, max(0, deadline - time.time())))
             accept |= paused(folder) or set()
+    return 0
 
 
 if __name__ == "__main__":

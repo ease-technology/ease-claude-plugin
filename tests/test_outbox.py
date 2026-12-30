@@ -1232,6 +1232,19 @@ def test_a_backstop_tick_is_not_typed_by_juan(tmp_path, text):
     assert turn(tmp_path) == {"typed": False, "prompt_id": None, "displayed": ""}
 
 
+def test_a_wake_sent_by_another_session_is_not_typed_by_juan_and_closes_no_news(tmp_path):
+    pilot_outbox(tmp_path)
+    wake = (
+        '<cross-session-message from="uds:/tmp/cc-socks/12134.sock" from-name="ease-98" from-mode="prompting">\n'
+        "ease pilot backstop tick: run the pilot's wake steps\n"
+        "</cross-session-message>"
+    )
+    assert ok(prompt(tmp_path, wake, prompt_id="p1"))
+    assert turn(tmp_path) == {"typed": False, "prompt_id": "p1", "displayed": ""}
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p1"))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+
+
 def test_an_untyped_turn_with_nothing_new_shows_nothing(tmp_path):
     pilot_outbox(tmp_path)
     assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=the_list(tmp_path)))
@@ -1392,6 +1405,38 @@ def test_the_same_or_an_absent_prompt_id_leaves_the_stored_turn_as_it_is(tmp_pat
     assert shown_as(display(tmp_path, prompt_id=hook_id)) == ""
     assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id=hook_id))
     assert turn(tmp_path) == stored
+
+
+def keeper_started(folder, session_id):
+    """Writes turn.json as the keeper does when it starts the pilot session_id."""
+    stored = {"typed": False, "prompt_id": None, "displayed": "", "keeper": session_id}
+    (folder / "turn.json").write_text(json.dumps(stored))
+
+
+@pytest.mark.parametrize("displays", [True, False], ids=["display-check first", "stop-check alone"])
+def test_the_first_turn_of_a_keeper_started_pilot_closes_no_news_and_its_next_bang_turn_is_typed(tmp_path, displays):
+    pilot_outbox(tmp_path)
+    keeper_started(tmp_path, PILOT)
+    remote_off = off(tmp_path)
+    if displays:
+        assert shown_as(display(tmp_path, final=False, prompt_id="p1")) == ""
+        assert shown_as(display(tmp_path, prompt_id="p1")) == the_list(tmp_path)
+    assert ok(stop(tmp_path, transcript_path=remote_off, last_assistant_message=IN_OTHER_WORDS, prompt_id="p1"))
+    assert states(tmp_path) == {"r1": "open", "d.md#1": "open"}
+    stored = turn(tmp_path)
+    assert (stored["typed"], stored["prompt_id"], "keeper" in stored) == (False, "p1", False)
+    assert ok(stop(tmp_path, transcript_path=remote_off, last_assistant_message=IN_OTHER_WORDS, prompt_id="p2"))
+    assert turn(tmp_path) == TYPED_P2
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
+
+
+def test_the_first_turn_of_a_session_the_keeper_did_not_start_is_typed(tmp_path):
+    pilot_outbox(tmp_path)
+    keeper_started(tmp_path, "another-session")
+    assert shown_as(display(tmp_path, prompt_id="p2")) is None
+    assert turn(tmp_path) == TYPED_P2
+    assert ok(stop(tmp_path, transcript_path=off(tmp_path), last_assistant_message=IN_OTHER_WORDS, prompt_id="p2"))
+    assert states(tmp_path) == {"r1": "closed", "d.md#1": "open"}
 
 
 @pytest.mark.parametrize("text", [None, "{not json", "[]"], ids=["missing", "not json", "not an object"])
@@ -1579,6 +1624,137 @@ def test_hooks_allow_everything_when_they_cannot_read_their_state(tmp_path):
     (tmp_path / "turn.json").mkdir()
     assert ok(prompt(tmp_path, TASK_PROMPT))
     assert (tmp_path / "outbox.json").read_text() == "{not json"
+
+
+# take, and the stop that ends the turn that took news
+
+
+def news(folder, *lines):
+    with open(folder / "inbox.txt", "a") as file:
+        file.writelines(line + "\n" for line in lines)
+
+
+def start_turn(folder, prompt_id):
+    """A pilot folder whose session's transcript is in the turn prompt_id."""
+    (folder / "pilot.session").write_text(PILOT + "\n")
+    (folder / "workspaces.json").write_text(json.dumps({"workspaces": [
+        {"name": "other", "config_dir": str(folder / "none")}, {"name": "ease", "config_dir": str(folder / "config")},
+    ]}))
+    project = folder / "config" / "projects" / "-x"
+    project.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "user", "promptId": prompt_id}, {"type": "assistant", "promptId": "not-a-user"}, {"type": "user"}]
+    with open(project / f"{PILOT}.jsonl", "a") as file:
+        file.writelines(json.dumps(line) + "\n" for line in lines)
+        file.write("{cut off\n")
+
+
+def take(folder, session_id=PILOT):
+    return subprocess.run(
+        [sys.executable, str(OUTBOX), "--dir", str(folder), "take"],
+        capture_output=True, text=True, env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id},
+    )
+
+
+def taken(folder):
+    """The contents of inbox.txt, inbox.taken and taken.turn, None for a missing one."""
+    paths = [folder / name for name in ("inbox.txt", "inbox.taken", "taken.turn")]
+    return tuple(path.read_text() if path.exists() else None for path in paths)
+
+
+def test_news_taken_by_a_cut_turn_is_printed_again_with_the_new_news(tmp_path):
+    start_turn(tmp_path, "p1")
+    news(tmp_path, "one", "two")
+    result = take(tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "one\ntwo\n", "")
+    assert taken(tmp_path) == (None, "one\ntwo\n", "p1")
+    # the turn is cut: no Stop hook runs
+    start_turn(tmp_path, "p2")
+    news(tmp_path, "three")
+    assert take(tmp_path).stdout == "one\ntwo\nthree\n"
+    assert taken(tmp_path) == (None, "one\ntwo\nthree\n", "p2")
+    assert ok(stop(tmp_path, prompt_id="p2"))
+    assert taken(tmp_path) == (None, None, None)
+
+
+def test_take_with_no_news_prints_nothing(tmp_path):
+    start_turn(tmp_path, "p1")
+    assert ok(take(tmp_path))
+    assert ok(stop(tmp_path, prompt_id="p1"))
+    assert taken(tmp_path) == (None, None, None)
+
+
+@pytest.mark.parametrize("session_id", ["other", ""])
+def test_take_outside_the_pilot_session_changes_nothing(tmp_path, session_id):
+    start_turn(tmp_path, "p1")
+    news(tmp_path, "one")
+    result = take(tmp_path, session_id=session_id)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "not the pilot" in result.stderr
+    assert taken(tmp_path) == ("one\n", None, None)
+
+
+@pytest.mark.parametrize("missing", ["workspaces.json", f"config/projects/-x/{PILOT}.jsonl"])
+def test_take_without_a_transcript_writes_no_turn(tmp_path, missing):
+    start_turn(tmp_path, "p1")
+    (tmp_path / missing).unlink()
+    news(tmp_path, "one")
+    assert take(tmp_path).stdout == "one\n"
+    assert ok(stop(tmp_path, prompt_id="p1"))
+    assert taken(tmp_path) == (None, "one\n", None)
+
+
+def test_a_notification_in_the_middle_of_the_turn_does_not_keep_the_taken_news(tmp_path):
+    start_turn(tmp_path, "p1")
+    assert ok(prompt(tmp_path, "how's it going", prompt_id="p1"))
+    news(tmp_path, "one")
+    take(tmp_path)
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    news(tmp_path, "two")
+    assert ok(stop(tmp_path, prompt_id="p1"))
+    assert taken(tmp_path) == ("two\n", None, None)
+
+
+def test_a_stop_of_another_turn_or_session_keeps_the_taken_news(tmp_path):
+    start_turn(tmp_path, "p1")
+    news(tmp_path, "one")
+    take(tmp_path)
+    assert ok(stop(tmp_path, prompt_id="p2"))
+    assert ok(stop(tmp_path))
+    assert ok(stop(tmp_path, session_id="other", prompt_id="p1"))
+    assert taken(tmp_path) == (None, "one\n", "p1")
+
+
+@pytest.mark.parametrize("then", ["listed", "stop_hook_active"])
+def test_a_blocked_stop_keeps_the_taken_news_until_the_stop_that_passes(tmp_path, then):
+    pilot_outbox(tmp_path)
+    start_turn(tmp_path, "p1")
+    news(tmp_path, "one")
+    take(tmp_path)
+    assert blocked(stop(tmp_path, last_assistant_message="Done.", prompt_id="p1"))
+    assert taken(tmp_path) == (None, "one\n", "p1")
+    reply = the_list(tmp_path) if then == "listed" else "Done."
+    assert ok(stop(tmp_path, stop_hook_active=then == "stop_hook_active", last_assistant_message=reply, prompt_id="p1"))
+    assert taken(tmp_path) == (None, None, None)
+
+
+def test_a_stop_that_passes_with_items_already_shown_deletes_the_taken_news(tmp_path):
+    pilot_outbox(tmp_path)
+    assert ok(stop(tmp_path, last_assistant_message=the_list(tmp_path)))
+    start_turn(tmp_path, "p1")
+    assert ok(prompt(tmp_path, TASK_PROMPT, prompt_id="p1"))
+    news(tmp_path, "one")
+    take(tmp_path)
+    assert ok(stop(tmp_path, last_assistant_message="Done.", prompt_id="p1"))
+    assert taken(tmp_path) == (None, None, None)
+
+
+def test_a_stop_that_cannot_read_the_outbox_deletes_the_taken_news(tmp_path):
+    start_turn(tmp_path, "p1")
+    (tmp_path / "outbox.json").write_text("{not json")
+    news(tmp_path, "one")
+    assert take(tmp_path).stdout == "one\n"
+    assert ok(stop(tmp_path, prompt_id="p1"))
+    assert taken(tmp_path) == (None, None, None)
 
 
 def test_remote_control_command_reads_the_session_transcript(tmp_path):
