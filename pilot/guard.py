@@ -6,7 +6,7 @@ anything else exits 0. Any error inside the guard also exits 2 with one `ASK JUA
 except a command that cannot be parsed, which is let through with a note. Standard library only.
 
 With --allow-pilot-commands, a Bash call that is not blocked and is only the pilot's `claude stop`,
-wake or worker start (see pilot_command) gets an explicit allow decision as JSON on stdout.
+wake, worker start or keeper on/off (see pilot_command) gets an explicit allow decision as JSON on stdout.
 The worker start names --model fable or --model opus right before the prompt.
 """
 import argparse
@@ -32,13 +32,15 @@ WORKER_FLAGS = [
     "--settings", "~/ease/.ease-context/pilot/worker-settings.json",
 ]
 WORKER_MODELS = {"fable", "opus"}
+KEEPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "keeper.py")
+KEEPER_FLAGS = ["--dir", "~/ease/.ease-context/pilot"]
 PILOT_NAME = re.compile(r"pilot-[A-Za-z0-9-]+")
 SHELL_EXPANDED = set("{}*?[#")
 PILOT_ALLOW = {
     "hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow",
-        "permissionDecisionReason": "pilot stop, wake or worker start",
+        "permissionDecisionReason": "pilot stop, wake, worker start or keeper on/off",
     }
 }
 
@@ -111,12 +113,22 @@ def config_dir(token):
 
 
 def pilot_piece(tokens):
-    """Which pilot form these tokens are: "cd", "stop", "wake", "worker", or None."""
+    """Which pilot form these tokens are: "cd", "stop", "wake", "worker", "keeper", or None."""
     if len(tokens) == 2 and tokens[0] == "cd" and plain(tokens[1]):
         return "cd"
     stop = tokens[1:] if tokens and config_dir(tokens[0]) else tokens
     if len(stop) == 3 and stop[:2] == ["claude", "stop"] and plain(stop[2]):
         return "stop"
+    if (
+        len(tokens) == 5
+        and tokens[0] == "python3"
+        and plain(tokens[1])
+        and os.path.isabs(tokens[1])
+        and os.path.realpath(tokens[1]) == KEEPER
+        and tokens[2:4] == KEEPER_FLAGS
+        and tokens[4] in ("on", "off")
+    ):
+        return "keeper"
     if tokens[:6] != CLEAN_ENV or len(tokens) < 7 or not config_dir(tokens[6]):
         return None
     if not tokens[6].split("=", 1)[1].startswith("/"):
@@ -138,8 +150,11 @@ def pilot_piece(tokens):
 
 
 def pilot_command(command):
-    """True when the command is only the pilot's `claude stop`, wake or worker start, with optional `cd <dir>` pieces.
+    """True when the command is only the pilot's `claude stop`, wake, worker start or keeper on/off, with optional
+    `cd <dir>` pieces.
 
+    The keeper form is `python3 <path> --dir ~/ease/.ease-context/pilot on` or `off`, where <path> is absolute and
+    resolves to the keeper.py next to this file.
     The worker start names --model fable or --model opus right before the prompt.
     Unquoted < > ( ) are split off as their own tokens, so a redirect or subshell never matches a form,
     and an unquoted { } * ? [ # refuses the whole command, since the shell would not pass it on as one argument.

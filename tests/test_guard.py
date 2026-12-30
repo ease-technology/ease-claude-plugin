@@ -10,6 +10,7 @@ import pytest
 from conftest import git_repo
 
 GUARD = Path(__file__).resolve().parent.parent / "pilot" / "guard.py"
+KEEPER = GUARD.parent / "keeper.py"
 PILOT_SKILL = GUARD.parent.parent / "skills" / "pilot" / "SKILL.md"
 
 
@@ -258,7 +259,7 @@ PILOT_ALLOW = {
     "hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow",
-        "permissionDecisionReason": "pilot stop, wake or worker start",
+        "permissionDecisionReason": "pilot stop, wake, worker start or keeper on/off",
     }
 }
 CLEAN_ENV = 'env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME"'
@@ -276,7 +277,14 @@ def worker_start(
     return f"cd ~/join-souk && {env} CLAUDE_CONFIG_DIR=/Users/j/.claude-souk claude --bg -n {name} {flags} {model} {prompt}"
 
 
+def keeper(path=KEEPER, folder="~/ease/.ease-context/pilot", command="on"):
+    return f'python3 "{path}" --dir {folder} {command}'
+
+
 PILOT_COMMANDS = [
+    keeper(command="on"),
+    keeper(command="off"),
+    keeper(PILOT_SKILL.parent / ".." / ".." / "pilot" / "keeper.py"),
     "claude stop abc",
     "CLAUDE_CONFIG_DIR=~/.claude-souk claude stop abc",
     WAKE,
@@ -359,6 +367,19 @@ def test_pilot_commands_get_no_allow_without_the_flag(repo, command):
         worker_start(flags="--model opus " + WORKER_FLAGS, model=""),
         worker_start(model="", prompt='"/ease:autopilot add login" --model opus'),
         WAKE.replace('"go on && stop"', '--model opus "go on && stop"'),
+        keeper("/tmp/keeper.py"),
+        keeper(GUARD.parent / "watcher.py"),
+        keeper("pilot/keeper.py"),
+        keeper("$HOME/keeper.py"),
+        keeper(folder="/tmp/pilot"),
+        keeper(command="run"),
+        keeper(command="--label x on"),
+        keeper(command="--installed /tmp/x.json on"),
+        keeper(command="on off"),
+        keeper(command="on > /tmp/x"),
+        keeper(command="on 2>&1"),
+        keeper(command="on; rm -rf x"),
+        "PATH=/tmp " + keeper(),
     ],
 )
 def test_no_allow_for_other_commands(repo, command):
